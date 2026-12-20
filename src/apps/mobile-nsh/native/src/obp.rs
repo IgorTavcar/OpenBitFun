@@ -327,6 +327,20 @@ pub(crate) mod tests {
         server: &'static str,
         sessions: Vec<ScriptedSession>,
     ) -> ScriptedDevice {
+        scripted_device_with_control(pair_key, client, server, sessions, None).await
+    }
+
+    // A test may process a command and return None to drop the connection
+    // before acknowledging the operation. Keep the same state across redials.
+    type ControlHandler = Arc<dyn Fn(Value) -> Option<Value> + Send + Sync>;
+
+    pub(crate) async fn scripted_device_with_control(
+        pair_key: [u8; 32],
+        client: &'static str,
+        server: &'static str,
+        sessions: Vec<ScriptedSession>,
+        control: Option<ControlHandler>,
+    ) -> ScriptedDevice {
         openbitfun_services_core::tls_provider::ensure_ring_crypto_provider();
         let certified =
             rcgen::generate_simple_self_signed(vec!["openbitfun.local".to_string()]).unwrap();
@@ -356,6 +370,7 @@ pub(crate) mod tests {
                 let fingerprint = fingerprint.clone();
                 let hellos = hello_sender.clone();
                 let session = sessions.lock().unwrap().pop_front();
+                let control = control.clone();
                 tokio::spawn(async move {
                     let hs_key = handshake::handshake_key(&pair_key);
                     let callback = |request: &Request,
@@ -458,6 +473,16 @@ pub(crate) mod tests {
                             "call" => {
                                 let id = frame["id"].clone();
                                 let answer = match frame["params"]["command"].as_str().unwrap() {
+                                    "remote_desktop_control" if control.is_some() => {
+                                        let request = frame["params"]["args"]["request"].clone();
+                                        let Some(result) =
+                                            control.as_ref().and_then(|run| run(request))
+                                        else {
+                                            let _ = ws.close(None).await;
+                                            return;
+                                        };
+                                        json!({"jsonrpc": "2.0", "id": id, "result": result})
+                                    }
                                     "echo" => {
                                         json!({"jsonrpc": "2.0", "id": id, "result": frame["params"]["args"]})
                                     }

@@ -543,6 +543,9 @@ pub const NATIVE_COMMANDS: &[(&str, NativeCommandSupport)] = &[
     ("remote_desktop_close", NativeCommandSupport::Native),
     ("remote_desktop_control", NativeCommandSupport::Native),
     ("remote_desktop_host_status", NativeCommandSupport::Native),
+    ("remote_desktop_local_prepare_paste", NativeCommandSupport::Native),
+    ("remote_desktop_local_setup", NativeCommandSupport::Native),
+    ("remote_desktop_local_transfer", NativeCommandSupport::Native),
     ("remote_desktop_local_viewer_close", NativeCommandSupport::Native),
     ("remote_desktop_local_viewer_open", NativeCommandSupport::Native),
     ("remote_desktop_open", NativeCommandSupport::Native),
@@ -1306,6 +1309,9 @@ pub(super) fn dispatch<'a>(
         "remote_desktop_close" => command_remote_desktop_close(host, args),
         "remote_desktop_control" => command_remote_desktop_control(host, args),
         "remote_desktop_host_status" => command_remote_desktop_host_status(host, args),
+        "remote_desktop_local_prepare_paste" => command_remote_desktop_local_prepare_paste(host, args),
+        "remote_desktop_local_setup" => command_remote_desktop_local_setup(host, args),
+        "remote_desktop_local_transfer" => command_remote_desktop_local_transfer(host, args),
         "remote_desktop_local_viewer_close" => command_remote_desktop_local_viewer_close(host, args),
         "remote_desktop_local_viewer_open" => command_remote_desktop_local_viewer_open(host, args),
         "remote_desktop_open" => command_remote_desktop_open(host, args),
@@ -6830,6 +6836,36 @@ fn command_remote_desktop_control(host: &Arc<NativeHost>, args: Value) -> Dispat
 fn command_remote_desktop_host_status(host: &Arc<NativeHost>, args: Value) -> DispatchFuture<'_> {
     Box::pin(async move {
         let result = crate::api::remote_desktop_api::remote_desktop_host_status().await;
+        CommandResponse(result).finish()
+    })
+}
+
+#[inline(never)]
+fn command_remote_desktop_local_prepare_paste(host: &Arc<NativeHost>, args: Value) -> DispatchFuture<'_> {
+    Box::pin(async move {
+        let result = crate::api::remote_desktop_api::remote_desktop_local_prepare_paste(
+            arg(&args, "request", "remote_desktop_local_prepare_paste")?,
+        ).await;
+        CommandResponse(result).finish()
+    })
+}
+
+#[inline(never)]
+fn command_remote_desktop_local_setup(host: &Arc<NativeHost>, args: Value) -> DispatchFuture<'_> {
+    Box::pin(async move {
+        let result = crate::api::remote_desktop_api::remote_desktop_local_setup(
+            arg(&args, "request", "remote_desktop_local_setup")?,
+        ).await;
+        CommandResponse(result).finish()
+    })
+}
+
+#[inline(never)]
+fn command_remote_desktop_local_transfer(host: &Arc<NativeHost>, args: Value) -> DispatchFuture<'_> {
+    Box::pin(async move {
+        let result = crate::api::remote_desktop_api::remote_desktop_local_transfer(
+            arg(&args, "request", "remote_desktop_local_transfer")?,
+        ).await;
         CommandResponse(result).finish()
     })
 }

@@ -1,17 +1,10 @@
-//! Native macOS System Service (`LaunchDaemon` + `LaunchAgent` pair, matching RustDesk / AnyDesk):
-//! - `/Library/LaunchDaemons/com.openbitfun.remote-desktop.plist` (`root`):
-//!   runs `openbitfun-rd-service --daemon`, serves local Unix socket `/var/run/openbitfun-rd.sock`
-//!   (verifying peer UID via `getpeereid`), and orchestrates unlock.
-//! - `/Library/LaunchAgents/com.openbitfun.remote-desktop-agent.plist`
-//!   (`LimitLoadToSessionType = [LoginWindow, Aqua]`):
-//!   runs `openbitfun-rd-service --macos-agent` inside BOTH the `LoginWindow` pre-login session
-//!   (as `root`) and the logged-in `Aqua` GUI session so it holds a live `WindowServer` context
-//!   for real macOS ANSI virtual-keycode `CGEventPost(kCGHIDEventTap)` injection!
-//! - Automatic secondary fallback: if macOS `SecureEventInput` blocks synthetic CGEvent typing
-//!   and loopback `screensharingd` (`127.0.0.1:5900`) is authorized, the `root` daemon tries
-//!   loopback ARD Type 30 once with strict bounded timeouts (never hangs).
+//! Local opt-in macOS helper. Only the installing console user's Aqua agent
+//! may register. Both sides check the kernel peer credentials and the agent
+//! executable. No LoginWindow agent, system Screen Sharing activation or
+//! fallback to a listener on a local TCP port.
 
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -20,11 +13,12 @@ use std::time::Duration;
 use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation, CGKeyCode};
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use openbitfun_services_core::process_manager::{create_command, create_tokio_command};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::unlock::rfb_ard;
+use crate::unlock::{self, ScreenState};
+use zeroize::Zeroizing;
 
 use super::{find_service_binary, ServiceRequest, ServiceResponse, SERVICE_BINARY_BASENAME};
 
@@ -48,32 +42,39 @@ fn installed_exe_path() -> PathBuf {
 // Client side (called by OpenBitFun Desktop / CLI host process)
 // ---------------------------------------------------------------------------
 
-async fn send_request(req: &ServiceRequest, timeout: Duration) -> Result<ServiceResponse, String> {
-    let payload = format!(
-        "{}\n",
-        serde_json::to_string(req)
-            .map_err(|e| format!("failed to serialize service request: {e}"))?
-    );
+async fn send_request(
+    req: &ServiceRequest,
+    timeout: Duration,
+    expected_pid: Option<u32>,
+    allowed: &(dyn Fn() -> bool + Sync),
+) -> Result<ServiceResponse, String> {
+    let mut payload =
+        Zeroizing::new(serde_json::to_vec(req).map_err(|_| "service_ipc_encode_failed")?);
+    payload.push(b'\n');
     tokio::time::timeout(timeout, async move {
         let mut stream = UnixStream::connect(SOCKET_PATH)
             .await
             .map_err(|e| format!("failed to connect to macOS remote desktop service: {e}"))?;
+        let pid = trusted_daemon(&stream).ok_or("unverified macOS remote desktop service")?;
+        if expected_pid.is_some_and(|expected| pid != expected) {
+            return Err("macOS remote desktop service changed".into());
+        }
+        if !allowed() {
+            return Err("unlock_disabled".into());
+        }
         stream
-            .write_all(payload.as_bytes())
+            .write_all(&payload)
             .await
             .map_err(|e| format!("failed to send request to macOS service: {e}"))?;
         let _ = stream.flush().await;
         let mut reader = BufReader::new(stream);
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .await
-            .map_err(|e| format!("failed to read response from macOS service: {e}"))?;
-        if line.trim().is_empty() {
-            return Err("macOS remote desktop service closed connection without reply".to_string());
+        let line = super::read_frame(&mut reader).await?;
+        let response: ServiceResponse =
+            serde_json::from_str(line.trim()).map_err(|_| "invalid service response")?;
+        if matches!(req, ServiceRequest::Ping) && response.pid != Some(pid) {
+            return Err("unexpected service identity".into());
         }
-        serde_json::from_str::<ServiceResponse>(line.trim())
-            .map_err(|e| format!("invalid response from macOS service: {e}"))
+        Ok(response)
     })
     .await
     .map_err(|_| "timed out communicating with macOS remote desktop service".to_string())?
@@ -87,12 +88,40 @@ pub fn is_running() -> bool {
 }
 
 pub async fn ping_service() -> Result<ServiceResponse, String> {
-    send_request(&ServiceRequest::Ping, Duration::from_secs(2)).await
+    send_request(&ServiceRequest::Ping, Duration::from_secs(2), None, &|| {
+        true
+    })
+    .await
+}
+
+impl ServiceResponse {
+    pub(crate) fn has_aqua_agent(&self) -> bool {
+        self.supports_unlock() && self.agent_connected
+    }
+}
+
+async fn wait_for_agent(limit: Duration) -> bool {
+    tokio::time::timeout(limit, async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if ping_service().await.is_ok_and(|s| s.has_aqua_agent()) {
+                break;
+            }
+        }
+    })
+    .await
+    .is_ok()
 }
 
 pub async fn ensure_installed(username: &str) -> Result<(), String> {
-    if ping_service().await.is_ok_and(|r| r.ok) {
-        return Ok(());
+    if let Ok(service) = ping_service().await {
+        // The Aqua agent briefly reconnects after a privacy setting changes.
+        // A live daemon on its own cannot perform a session-bound unlock.
+        if service.has_aqua_agent()
+            || (service.supports_unlock() && wait_for_agent(Duration::from_secs(2)).await)
+        {
+            return Ok(());
+        }
     }
 
     let source_exe = find_service_binary().ok_or_else(|| {
@@ -137,29 +166,42 @@ pub async fn ensure_installed(username: &str) -> Result<(), String> {
         ));
     }
 
-    for _ in 0..24 {
-        if ping_service().await.is_ok_and(|r| r.ok) {
-            return Ok(());
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
+    // Accessibility is a separate user grant, reported by setup_reason.
+    // Never present another admin prompt merely because that grant is missing.
+    if wait_for_agent(Duration::from_secs(6)).await {
+        return Ok(());
     }
-
-    Err(
-        "unlock_macos_service_required: macOS system service installed but did not start"
-            .to_string(),
-    )
+    Err("unlock_macos_service_required: the macOS desktop agent did not connect".into())
 }
 
-pub async fn unlock(username: &str, password: &str) -> Result<(), String> {
+pub(super) async fn unlock(
+    username: &str,
+    password: &str,
+    allowed: &(dyn Fn() -> bool + Sync),
+) -> Result<(), String> {
+    let helper = ping_service()
+        .await
+        .map_err(|_| "unlock_macos_service_required")?;
+    if !helper.has_aqua_agent() {
+        return Err("unlock_macos_service_required".into());
+    }
+    if !helper.accessibility_trusted {
+        return Err("unlock_macos_accessibility_required".into());
+    }
+    if unlock::macos::screen_state() != ScreenState::Locked {
+        return Err("unlock_not_confirmed".into());
+    }
     let resp = send_request(
-        &ServiceRequest::Unlock {
+        &Zeroizing::new(ServiceRequest::Unlock {
             username: username.to_string(),
             password: password.to_string(),
-        },
+        }),
         Duration::from_secs(10),
+        helper.pid,
+        allowed,
     )
     .await
-    .map_err(|e| format!("unlock_macos_service_required: {e}"))?;
+    .map_err(|e| super::service_error("unlock_macos_service_required", e))?;
     if resp.ok {
         Ok(())
     } else {
@@ -210,13 +252,27 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             }
             install_macos_service(&user, uid)
         }
-        "--daemon" => run_macos_daemon(),
+        "--daemon" => {
+            let uid = args
+                .windows(2)
+                .find(|pair| pair[0] == "--uid")
+                .and_then(|pair| pair[1].parse::<u32>().ok())
+                .filter(|uid| *uid != 0)
+                .ok_or("unlock_macos_service_required: reinstall for the active user")?;
+            run_macos_daemon(uid)
+        }
         "--macos-agent" => run_macos_agent(),
         other => Err(format!("unknown argument: {other}")),
     }
 }
 
 fn install_macos_service(username: &str, user_uid: Option<u32>) -> Result<(), String> {
+    let owner = user_uid
+        .filter(|uid| *uid != 0 && console_owner() == Some(*uid))
+        .ok_or("unlock_invalid_username: no active console account")?;
+    if unlock::username_for_uid(owner).as_deref() != Some(username) {
+        return Err("unlock_invalid_username".into());
+    }
     let current_exe =
         std::env::current_exe().map_err(|e| format!("failed to locate current executable: {e}"))?;
     let target_dir = PathBuf::from(INSTALLED_DIR);
@@ -224,6 +280,13 @@ fn install_macos_service(username: &str, user_uid: Option<u32>) -> Result<(), St
 
     std::fs::create_dir_all(&target_dir)
         .map_err(|e| format!("failed to create {}: {e}", target_dir.display()))?;
+    let dir = std::fs::symlink_metadata(&target_dir).map_err(|_| "untrusted helper directory")?;
+    if !dir.is_dir() || dir.uid() != 0 || dir.mode() & 0o022 != 0 {
+        return Err("untrusted helper directory".into());
+    }
+    if std::fs::symlink_metadata(&target_exe).is_ok_and(|f| !f.is_file() || f.uid() != 0) {
+        return Err("untrusted installed helper".into());
+    }
     std::fs::set_permissions(&target_dir, std::fs::Permissions::from_mode(0o755))
         .map_err(|e| format!("failed to chmod {}: {e}", target_dir.display()))?;
 
@@ -246,11 +309,7 @@ fn install_macos_service(username: &str, user_uid: Option<u32>) -> Result<(), St
     let _ = create_command("/usr/sbin/chown")
         .args(["root:wheel", &target_exe.to_string_lossy()])
         .output();
-    // Ensure a valid ad-hoc signature if unsigned so macOS TCC tracks Accessibility cleanly.
-    let _ = create_command("/usr/bin/codesign")
-        .args(["--force", "--sign", "-", &target_exe.to_string_lossy()])
-        .output();
-
+    // Preserve the bundled signature and its existing TCC identity.
     let exe_str = target_exe.to_string_lossy();
     let daemon_plist = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -263,6 +322,8 @@ fn install_macos_service(username: &str, user_uid: Option<u32>) -> Result<(), St
     <array>
         <string>{exe_str}</string>
         <string>--daemon</string>
+        <string>--uid</string>
+        <string>{owner}</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -295,13 +356,8 @@ fn install_macos_service(username: &str, user_uid: Option<u32>) -> Result<(), St
     <true/>
     <key>LimitLoadToSessionType</key>
     <array>
-        <string>LoginWindow</string>
         <string>Aqua</string>
     </array>
-    <key>StandardOutPath</key>
-    <string>/tmp/openbitfun-rd-agent.log</string>
-    <key>StandardErrorPath</key>
-    <string>/tmp/openbitfun-rd-agent.err</string>
 </dict>
 </plist>
 "#
@@ -347,27 +403,6 @@ fn install_macos_service(username: &str, user_uid: Option<u32>) -> Result<(), St
             .output();
     }
 
-    // Best-effort: configure Apple Screen Sharing user access via official kickstart as a
-    // secondary fallback when macOS SecureEventInput restricts synthetic keystrokes on lock.
-    let kickstart =
-        "/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart";
-    if Path::new(kickstart).is_file() && !username.trim().is_empty() {
-        let _ = create_command(kickstart)
-            .args([
-                "-activate",
-                "-configure",
-                "-access",
-                "-on",
-                "-users",
-                username.trim(),
-                "-privs",
-                "-all",
-                "-restart",
-                "-agent",
-            ])
-            .output();
-    }
-
     Ok(())
 }
 
@@ -376,7 +411,7 @@ fn install_macos_service(username: &str, user_uid: Option<u32>) -> Result<(), St
 // ---------------------------------------------------------------------------
 
 struct AgentTask {
-    password: String,
+    password: Zeroizing<String>,
     reply: oneshot::Sender<Result<(), String>>,
 }
 
@@ -385,7 +420,10 @@ struct ConnectedAgent {
     accessibility_trusted: bool,
 }
 
-fn run_macos_daemon() -> Result<(), String> {
+fn run_macos_daemon(owner: u32) -> Result<(), String> {
+    if unsafe { libc::geteuid() } != 0 || owner == 0 {
+        return Err("invalid macOS helper owner".into());
+    }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -395,7 +433,10 @@ fn run_macos_daemon() -> Result<(), String> {
         let _ = std::fs::remove_file(SOCKET_PATH);
         let listener = UnixListener::bind(SOCKET_PATH)
             .map_err(|e| format!("failed to bind {SOCKET_PATH}: {e}"))?;
-        let _ = std::fs::set_permissions(SOCKET_PATH, std::fs::Permissions::from_mode(0o666));
+        std::fs::set_permissions(SOCKET_PATH, std::fs::Permissions::from_mode(0o600))
+            .map_err(|_| "failed to restrict macOS helper socket")?;
+        std::os::unix::fs::chown(SOCKET_PATH, Some(owner), None)
+            .map_err(|_| "failed to bind macOS helper to installing account")?;
 
         let active_agent: Arc<Mutex<Option<ConnectedAgent>>> = Arc::new(Mutex::new(None));
 
@@ -405,7 +446,7 @@ fn run_macos_daemon() -> Result<(), String> {
             };
             let agent_slot = Arc::clone(&active_agent);
             tokio::spawn(async move {
-                handle_daemon_connection(stream, agent_slot).await;
+                handle_daemon_connection(stream, agent_slot, owner).await;
             });
         }
     })
@@ -422,33 +463,75 @@ fn verify_peer_uid(stream: &UnixStream) -> Option<u32> {
     }
 }
 
+fn console_owner() -> Option<u32> {
+    std::fs::metadata("/dev/console")
+        .ok()
+        .map(|m| m.uid())
+        .filter(|uid| *uid != 0)
+}
+
+fn trusted_executable(stream: &UnixStream) -> Option<u32> {
+    let expected = installed_exe_path();
+    for path in [expected.parent()?, &expected] {
+        let metadata = std::fs::symlink_metadata(path).ok()?;
+        if metadata.is_symlink() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+            return None;
+        }
+    }
+    let mut pid: libc::pid_t = 0;
+    let mut len = std::mem::size_of_val(&pid) as libc::socklen_t;
+    let mut path = [0u8; 4096];
+    // SAFETY: buffers use the Darwin LOCAL_PEERPID and proc_pidpath ABIs;
+    // the returned length is checked before accessing the path.
+    unsafe {
+        if libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            std::ptr::from_mut(&mut pid).cast(),
+            &mut len,
+        ) != 0
+            || pid <= 0
+        {
+            return None;
+        }
+        let n = libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32);
+        (n > 0 && path.get(..n as usize) == Some(expected.as_os_str().as_bytes()))
+            .then_some(pid as u32)
+    }
+}
+
+fn trusted_daemon(stream: &UnixStream) -> Option<u32> {
+    if verify_peer_uid(stream) != Some(0) {
+        return None;
+    }
+    trusted_executable(stream)
+}
+
 async fn handle_daemon_connection(
     stream: UnixStream,
     active_agent: Arc<Mutex<Option<ConnectedAgent>>>,
+    owner: u32,
 ) {
-    let Some(_peer_uid) = verify_peer_uid(&stream) else {
+    if owner == 0 || verify_peer_uid(&stream) != Some(owner) {
         return;
-    };
-
+    }
+    let trusted_agent = trusted_executable(&stream).is_some();
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
-    let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line)).await
+    let Ok(Ok(line)) =
+        tokio::time::timeout(Duration::from_secs(5), super::read_frame(&mut reader)).await
     else {
         return;
     };
-    if n == 0 {
-        return;
-    }
-
     let req = match serde_json::from_str::<ServiceRequest>(line.trim()) {
         Ok(r) => r,
-        Err(err) => {
+        Err(_) => {
             let _ = write_json_line(
                 &mut write_half,
                 &ServiceResponse {
                     ok: false,
-                    error: Some(format!("invalid request: {err}")),
+                    error: Some("invalid service request".into()),
                     as_system: true,
                     ..Default::default()
                 },
@@ -461,9 +544,12 @@ async fn handle_daemon_connection(
     match req {
         ServiceRequest::AgentHello {
             accessibility_trusted,
-            ..
+            uid,
         } => {
-            // Persistent bidirectional channel with the LoginWindow / Aqua LaunchAgent.
+            if uid != owner || !trusted_agent {
+                return;
+            }
+            // Only the installed Aqua agent for this socket's owner can register.
             let (tx, mut rx) = mpsc::channel::<AgentTask>(4);
             if let Ok(mut guard) = active_agent.lock() {
                 *guard = Some(ConnectedAgent {
@@ -481,21 +567,36 @@ async fn handle_daemon_connection(
             )
             .await;
 
-            while let Some(task) = rx.recv().await {
-                let cmd_json =
-                    serde_json::json!({ "op": "type_password", "password": task.password });
-                let send_res = write_json_line(&mut write_half, &cmd_json).await;
+            loop {
+                let task = tokio::select! {
+                    _ = super::read_frame(&mut reader) => break,
+                    next = rx.recv() => match next { Some(task) => task, None => break },
+                };
+                if console_owner() != Some(owner) || task.reply.is_closed() {
+                    let _ = task.reply.send(Err("unlock_not_confirmed".into()));
+                    continue;
+                }
+                #[derive(serde::Serialize)]
+                struct AgentCommand<'a> {
+                    op: &'static str,
+                    password: &'a str,
+                }
+                let command = AgentCommand {
+                    op: "type_password",
+                    password: task.password.as_str(),
+                };
+                let send_res = write_json_line(&mut write_half, &command).await;
                 if send_res.is_err() {
                     let _ = task
                         .reply
-                        .send(Err("macOS LoginWindow/Aqua agent disconnected".to_string()));
+                        .send(Err("macOS Aqua agent disconnected".to_string()));
                     break;
                 }
-                let mut ack = String::new();
                 let read_res =
-                    tokio::time::timeout(Duration::from_secs(6), reader.read_line(&mut ack)).await;
+                    tokio::time::timeout(Duration::from_secs(6), super::read_frame(&mut reader))
+                        .await;
                 match read_res {
-                    Ok(Ok(bytes)) if bytes > 0 => {
+                    Ok(Ok(ack)) => {
                         let parsed = serde_json::from_str::<ServiceResponse>(ack.trim()).ok();
                         if parsed.as_ref().is_some_and(|r| r.ok) {
                             let _ = task.reply.send(Ok(()));
@@ -520,7 +621,11 @@ async fn handle_daemon_connection(
             let (agent_connected, accessibility_trusted) = active_agent
                 .lock()
                 .ok()
-                .and_then(|g| g.as_ref().map(|a| (true, a.accessibility_trusted)))
+                .and_then(|g| {
+                    g.as_ref()
+                        .filter(|a| !a.tx.is_closed())
+                        .map(|a| (true, a.accessibility_trusted))
+                })
                 .unwrap_or((false, false));
             let _ = write_json_line(
                 &mut write_half,
@@ -528,6 +633,7 @@ async fn handle_daemon_connection(
                     ok: true,
                     as_system: true,
                     pid: Some(std::process::id()),
+                    session_bound_unlock: true,
                     agent_connected,
                     accessibility_trusted,
                     ..Default::default()
@@ -536,7 +642,13 @@ async fn handle_daemon_connection(
             .await;
         }
         ServiceRequest::Unlock { username, password } => {
-            let result = perform_macos_daemon_unlock(&active_agent, &username, &password).await;
+            let result = perform_macos_daemon_unlock(
+                &active_agent,
+                owner,
+                &username,
+                Zeroizing::new(password),
+            )
+            .await;
             let resp = match result {
                 Ok(()) => ServiceResponse {
                     ok: true,
@@ -569,76 +681,37 @@ async fn handle_daemon_connection(
 
 async fn perform_macos_daemon_unlock(
     active_agent: &Arc<Mutex<Option<ConnectedAgent>>>,
+    owner: u32,
     username: &str,
-    password: &str,
+    password: Zeroizing<String>,
 ) -> Result<(), String> {
-    // 1. Wake the display cleanly so the lock-screen password input is active.
-    let mut wake = create_tokio_command("/usr/bin/caffeinate");
-    wake.args(["-u", "-t", "5"]);
-    let _ = wake.spawn();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-
-    // 2. Primary: dispatch real ANSI virtual-keycode typing to our LoginWindow/Aqua LaunchAgent.
-    let agent_tx = active_agent
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|a| a.tx.clone()));
-    if let Some(tx) = agent_tx {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        if tx
-            .send(AgentTask {
-                password: password.to_string(),
-                reply: reply_tx,
-            })
-            .await
-            .is_ok()
-        {
-            if let Ok(Ok(Ok(()))) = tokio::time::timeout(Duration::from_secs(5), reply_rx).await {
-                // Allow LoginWindow to process authentication before returning.
-                tokio::time::sleep(Duration::from_millis(900)).await;
-                // Check if screen unlocked already via CGSession or let caller poll briefly.
-                if !crate::unlock::macos::is_screen_locked() {
-                    return Ok(());
-                }
-            }
-        }
-    }
-
-    // 3. Secondary fallback: if macOS SecureEventInput blocked CGEventPost AND Apple Screen Sharing
-    //    is listening locally, try loopback ARD Type 30 once with strict bounded timeout.
-    if std::net::TcpStream::connect_timeout(
-        &std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 5900)),
-        Duration::from_millis(200),
-    )
-    .is_ok()
+    if console_owner() != Some(owner)
+        || unlock::username_for_uid(owner).as_deref() != Some(username)
     {
-        if rfb_ard::unlock_via_loopback_ard(username, password)
-            .await
-            .is_ok()
-        {
-            return Ok(());
+        return Err("unlock_auth_failed".into());
+    }
+    unlock::check_password(&password)?;
+    let tx = {
+        let guard = active_agent
+            .lock()
+            .map_err(|_| "unlock_macos_service_required")?;
+        let agent = guard
+            .as_ref()
+            .filter(|agent| !agent.tx.is_closed())
+            .ok_or("unlock_macos_service_required")?;
+        if !agent.accessibility_trusted {
+            return Err("unlock_macos_accessibility_required".into());
         }
-    }
-
-    // If the agent was not Accessibility-trusted, tell the caller clearly what permission is needed.
-    let trusted = active_agent
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|a| a.accessibility_trusted))
-        .unwrap_or(false);
-    if !trusted {
-        return Err(
-            "unlock_macos_accessibility_required: grant Accessibility permission to OpenBitFun / openbitfun-rd-service in macOS Privacy & Security"
-                .to_string(),
-        );
-    }
-
-    Ok(())
+        agent.tx.clone()
+    };
+    let (reply, response) = oneshot::channel();
+    tx.try_send(AgentTask { password, reply })
+        .map_err(|_| "unlock_macos_service_required")?;
+    tokio::time::timeout(Duration::from_secs(6), response)
+        .await
+        .map_err(|_| "unlock_not_confirmed: agent timeout")?
+        .map_err(|_| "unlock_macos_service_required")?
 }
-
-// ---------------------------------------------------------------------------
-// LoginWindow / Aqua LaunchAgent (runs inside active WindowServer GUI session)
-// ---------------------------------------------------------------------------
 
 fn run_macos_agent() -> Result<(), String> {
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -660,6 +733,7 @@ fn run_macos_agent() -> Result<(), String> {
 }
 
 async fn run_agent_session(stream: UnixStream) -> Result<(), String> {
+    trusted_daemon(&stream).ok_or("unverified macOS daemon")?;
     let (read_half, mut write_half) = stream.into_split();
     let uid = unsafe { libc::geteuid() };
     let accessibility_trusted = unsafe { AXIsProcessTrusted() };
@@ -673,38 +747,40 @@ async fn run_agent_session(stream: UnixStream) -> Result<(), String> {
     .await?;
 
     let mut reader = BufReader::new(read_half);
-    let mut ack = String::new();
-    if reader
-        .read_line(&mut ack)
-        .await
-        .map_err(|e| format!("agent hello read failed: {e}"))?
-        == 0
-    {
-        return Ok(());
+    let ack = super::read_frame(&mut reader).await?;
+    if !serde_json::from_str::<ServiceResponse>(&ack).is_ok_and(|r| r.ok && r.as_system) {
+        return Err("macOS agent registration refused".into());
     }
 
     loop {
-        let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
-            .await
-            .map_err(|e| format!("agent read failed: {e}"))?;
-        if n == 0 {
-            return Ok(());
+        #[derive(serde::Deserialize)]
+        struct Command {
+            op: String,
+            password: String,
         }
-        let val: serde_json::Value = match serde_json::from_str(line.trim()) {
-            Ok(v) => v,
-            Err(_) => continue,
+        let line = {
+            let read = super::read_frame(&mut reader);
+            tokio::pin!(read);
+            loop {
+                tokio::select! {
+                    line = &mut read => break line?,
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                        // Refresh the daemon's status after TCC changes without
+                        // requiring an app restart or invoking an OS prompt.
+                        if unsafe { AXIsProcessTrusted() } != accessibility_trusted {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
         };
-        if val.get("op").and_then(|v| v.as_str()) == Some("type_password") {
-            let pw = val
-                .get("password")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
+        let command: Command =
+            serde_json::from_str(&line).map_err(|_| "invalid service command")?;
+        let pw = Zeroizing::new(command.password);
+        if command.op == "type_password" {
             let res = tokio::task::spawn_blocking(move || type_password_via_cgevent(&pw))
                 .await
-                .unwrap_or_else(|e| Err(format!("cgevent worker panicked: {e}")));
+                .unwrap_or_else(|_| Err("unlock_not_confirmed".into()));
             let resp = match res {
                 Ok(()) => ServiceResponse {
                     ok: true,
@@ -726,6 +802,19 @@ async fn run_agent_session(stream: UnixStream) -> Result<(), String> {
 /// Injects wake Shift tap + password using real macOS ANSI virtual keycodes (avoiding
 /// LoginWindow dropping keycode=0 Unicode-only events) + Return via `CGEventPost(HID)`.
 fn type_password_via_cgevent(password: &str) -> Result<(), String> {
+    unlock::check_password(password)?;
+    let check = || {
+        if !unsafe { AXIsProcessTrusted() } {
+            return Err("unlock_macos_accessibility_required".to_string());
+        }
+        if console_owner() != Some(unsafe { libc::geteuid() })
+            || unlock::macos::screen_state() != ScreenState::Locked
+        {
+            return Err("unlock_not_confirmed".into());
+        }
+        Ok(())
+    };
+    check()?;
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|_| "failed to create macOS CGEventSource".to_string())?;
 
@@ -734,6 +823,7 @@ fn type_password_via_cgevent(password: &str) -> Result<(), String> {
     std::thread::sleep(Duration::from_millis(260));
 
     for ch in password.chars() {
+        check()?;
         if let Some((keycode, shifted)) = ascii_to_macos_keycode(ch) {
             let flags = if shifted {
                 CGEventFlags::CGEventFlagShift
@@ -750,6 +840,7 @@ fn type_password_via_cgevent(password: &str) -> Result<(), String> {
     }
 
     std::thread::sleep(Duration::from_millis(45));
+    check()?;
     // kVK_Return = 36
     post_keycode(&source, 36, CGEventFlags::CGEventFlagNull)?;
     Ok(())
@@ -891,8 +982,9 @@ async fn write_json_line<T: serde::Serialize>(
     writer: &mut tokio::net::unix::OwnedWriteHalf,
     value: &T,
 ) -> Result<(), String> {
-    let mut text =
-        serde_json::to_string(value).map_err(|e| format!("failed to serialize json: {e}"))?;
+    let mut text = Zeroizing::new(
+        serde_json::to_string(value).map_err(|_| "failed to serialize helper message")?,
+    );
     text.push('\n');
     writer
         .write_all(text.as_bytes())
@@ -906,4 +998,88 @@ async fn write_json_line<T: serde::Serialize>(
 
 fn shell_escape(input: &str) -> String {
     input.replace('\'', "'\\''")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn untrusted_daemon_never_receives_an_agent_hello() {
+        use tokio::io::AsyncReadExt;
+        let (mut peer, agent) = UnixStream::pair().unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(1), run_agent_session(agent))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error, "unverified macOS daemon");
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn ping_reports_agent_disconnect_and_accessibility_without_authentication() {
+        let uid = unsafe { libc::geteuid() };
+        if uid == 0 {
+            // The daemon refuses root as an interactive console owner.
+            return;
+        }
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("rd.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        for (connected, trusted) in [(true, false), (true, true), (false, true)] {
+            let (tx, mut rx) = mpsc::channel(1);
+            if !connected {
+                rx.close();
+            }
+            let agent = Arc::new(Mutex::new(Some(ConnectedAgent {
+                tx,
+                accessibility_trusted: trusted,
+            })));
+            let (client, mut output) = UnixStream::connect(&path).await.unwrap().into_split();
+            let (server, _) = listener.accept().await.unwrap();
+            assert_eq!(verify_peer_uid(&server), Some(uid));
+            write_json_line(&mut output, &ServiceRequest::Ping)
+                .await
+                .unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                handle_daemon_connection(server, agent, uid),
+            )
+            .await
+            .unwrap();
+            let line = super::super::read_frame(&mut BufReader::new(client))
+                .await
+                .unwrap();
+            let status: ServiceResponse = serde_json::from_str(&line).unwrap();
+            assert!(status.supports_unlock());
+            assert_eq!(status.has_aqua_agent(), connected);
+            assert_eq!(status.agent_connected, connected);
+            assert_eq!(status.accessibility_trusted, connected && trusted);
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn wrong_owner_and_untrusted_process_cannot_register_an_agent() {
+        let uid = unsafe { libc::geteuid() };
+        let agent = Arc::new(Mutex::new(None));
+        for owner in [uid, uid.saturating_add(1)] {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let mut hello = serde_json::to_vec(&ServiceRequest::AgentHello {
+                uid: owner,
+                accessibility_trusted: true,
+            })
+            .unwrap();
+            hello.push(b'\n');
+            client.write_all(&hello).await.unwrap();
+            client.shutdown().await.unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                handle_daemon_connection(server, agent.clone(), owner),
+            )
+            .await
+            .unwrap();
+            assert!(agent.lock().unwrap().is_none());
+        }
+    }
 }

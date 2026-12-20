@@ -1,11 +1,11 @@
 {
   "schemaVersion": 2,
   "generatedFrom": "src/shared/interactive-capabilities/catalog.json",
-  "catalogDigest": "46e3e8f7e4bfdb6ec5c8d201e13e47e4d9f798ecef1172745ec105ef8a28f82f",
-  "commandCount": 751,
+  "catalogDigest": "d1e855d87f0a7f5e2837fd13a5c092a2489fe81f42a5aa7ef129ed3c2d59b422",
+  "commandCount": 754,
   "coverage": {
-    "commandCount": 751,
-    "documentedCommandCount": 656,
+    "commandCount": 754,
+    "documentedCommandCount": 659,
     "implementationCommandCount": 95,
     "implementationDigest": "298ff97393760cfc4804040fb814b52e55df73729c97fd47a3a039ef6b531c84"
   },
@@ -8215,6 +8215,54 @@
       "rustPath": "api::remote_desktop_api::remote_desktop_host_status",
       "sourceFile": "src/apps/desktop/src/api/remote_desktop_api.rs",
       "signature": "fn remote_desktop_host_status() -> Result<RemoteDesktopHostStatusResponse, String>",
+      "remoteWorkspacePolicy": "WorkspaceAgnostic"
+    },
+    {
+      "id": "remote_desktop_local_prepare_paste",
+      "moduleId": "remote_desktop",
+      "capabilityId": "feature.remote-connect",
+      "capabilityIds": [
+        "feature.remote-connect"
+      ],
+      "documentedItemIds": [
+        "feature.remote-connect:remote-desktop"
+      ],
+      "visibility": "documented",
+      "rustPath": "api::remote_desktop_api::remote_desktop_local_prepare_paste",
+      "sourceFile": "src/apps/desktop/src/api/remote_desktop_api.rs",
+      "signature": "fn remote_desktop_local_prepare_paste( request: RemoteDesktopLocalPreparePasteRequest, ) -> Result<bool, String>",
+      "remoteWorkspacePolicy": "WorkspaceAgnostic"
+    },
+    {
+      "id": "remote_desktop_local_setup",
+      "moduleId": "remote_desktop",
+      "capabilityId": "feature.remote-connect",
+      "capabilityIds": [
+        "feature.remote-connect"
+      ],
+      "documentedItemIds": [
+        "feature.remote-connect:remote-desktop"
+      ],
+      "visibility": "documented",
+      "rustPath": "api::remote_desktop_api::remote_desktop_local_setup",
+      "sourceFile": "src/apps/desktop/src/api/remote_desktop_api.rs",
+      "signature": "fn remote_desktop_local_setup( request: RemoteDesktopLocalSetupRequest, ) -> Result<RemoteDesktopLocalSetupStatus, String>",
+      "remoteWorkspacePolicy": "WorkspaceAgnostic"
+    },
+    {
+      "id": "remote_desktop_local_transfer",
+      "moduleId": "remote_desktop",
+      "capabilityId": "feature.remote-connect",
+      "capabilityIds": [
+        "feature.remote-connect"
+      ],
+      "documentedItemIds": [
+        "feature.remote-connect:remote-desktop"
+      ],
+      "visibility": "documented",
+      "rustPath": "api::remote_desktop_api::remote_desktop_local_transfer",
+      "sourceFile": "src/apps/desktop/src/api/remote_desktop_api.rs",
+      "signature": "fn remote_desktop_local_transfer( request: RemoteDesktopLocalTransferRequest, ) -> Result<RemoteDesktopTransferStatus, String>",
       "remoteWorkspacePolicy": "WorkspaceAgnostic"
     },
     {

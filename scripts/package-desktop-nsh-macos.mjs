@@ -22,10 +22,12 @@
 // TAURI_UPDATER_PUBKEY so the backend verifies packages with the release key.
 // Requires Rust 1.97 or newer for the NSH crates.
 
+import { verifyMediaPackage } from "./remote-desktop-package.mjs";
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   backendResources,
+  backendEnv,
   cargoOutDir,
   copyResources,
   copyUiBundle,
@@ -73,12 +75,15 @@ for (const dir of ["MacOS", "Frameworks", "Resources/nsh"]) {
   mkdirSync(join(contents, dir), { recursive: true });
 }
 
+const backendDir = cargoOutDir(options, backendEnv(productEnv));
 const runner = join(cargoOutDir(options), "openbitfun-nsh");
-const dylib = join(cargoOutDir(options, productEnv), "libopenbitfun_desktop_lib.dylib");
-const rdService = join(cargoOutDir(options, productEnv), "openbitfun-rd-service");
-requireFiles([runner, dylib, join(nshOut, "bundle.nshc")]);
+const dylib = join(backendDir, "libopenbitfun_desktop_lib.dylib");
+const rdService = join(backendDir, "openbitfun-rd-service");
+const rdStream = join(backendDir, "openbitfun-rd-stream");
+requireFiles([runner, dylib, rdStream, rdService, join(nshOut, "bundle.nshc")]);
+cpSync(rdStream, join(contents, "MacOS", "openbitfun-rd-stream"));
 cpSync(runner, join(contents, "MacOS", executable));
-if (existsSync(rdService)) cpSync(rdService, join(contents, "MacOS", "openbitfun-rd-service"));
+cpSync(rdService, join(contents, "MacOS", "openbitfun-rd-service"));
 // Upgrade bridge from the retired Tauri desktop: an installed Tauri build reads
 // `platforms["darwin-<arch>"]` and installs this same bundle. Its installer
 // (`update_maintenance/macos.rs` of that release) requires
@@ -104,6 +109,8 @@ copyResources(
   join(contents, "Resources"),
 );
 
+verifyMediaPackage(join(contents, "MacOS"), { resources: join(contents, "Resources"), windows: false });
+
 const xml = value => String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const plist = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -122,11 +129,23 @@ const plist = `<?xml version="1.0" encoding="UTF-8"?>
 	<key>LSMinimumSystemVersion</key><string>14.0</string>
 	<key>NSHighResolutionCapable</key><true/>
 	<key>NSPrincipalClass</key><string>NSApplication</string>
+	<key>NSLocalNetworkUsageDescription</key><string>${xml(appName)} uses the local network to connect directly to your devices for remote desktop, input and file transfers.</string>
 	<key>NSMicrophoneUsageDescription</key><string>${xml(appName)} uses the microphone for voice input and local speech transcription.</string>
 </dict>
 </plist>
 `;
 writeFileSync(join(contents, "Info.plist"), plist);
+for (const [locale, purpose] of [
+  ["zh-Hans", "使用本地网络直连你的设备，传输远程画面、键鼠操作和文件。"],
+  ["zh-Hant", "使用區域網路直接連線至你的裝置，傳輸遠端畫面、鍵盤與滑鼠操作及檔案。"],
+]) {
+  const localized = join(contents, "Resources", `${locale}.lproj`);
+  mkdirSync(localized, { recursive: true });
+  writeFileSync(
+    join(localized, "InfoPlist.strings"),
+    `"NSLocalNetworkUsageDescription" = ${JSON.stringify(`${appName} ${purpose}`)};\n`,
+  );
+}
 
 // Ad hoc signature for local runs; release signing and notarization belong to the release pipeline.
 // Sign nested sidecar Mach-O binaries and bundles (.framework, .app) bottom-up first so

@@ -135,6 +135,28 @@ pub async fn fetch_credentials_with(
     client_version: &str,
     roots: TlsRoots,
 ) -> Result<MeshCredentials, FetchError> {
+    match issue_credentials(base_url, access_token, device_id, client_version, roots).await? {
+        Issuance::Granted(credentials) => Ok(credentials),
+        Issuance::Denied(status) => Err(FetchError::Refused(format!(
+            "the account server refused Link credentials (HTTP {status}); sign in again"
+        ))),
+    }
+}
+
+// The session supervisor must distinguish a rejected identity from an
+// invalid issuer document without interpreting human-readable error text.
+pub(crate) enum Issuance {
+    Granted(MeshCredentials),
+    Denied(reqwest::StatusCode),
+}
+
+pub(crate) async fn issue_credentials(
+    base_url: &str,
+    access_token: &str,
+    device_id: &str,
+    client_version: &str,
+    roots: TlsRoots,
+) -> Result<Issuance, FetchError> {
     let client = http_client(roots).map_err(FetchError::Transient)?;
     let base = base_url.trim().trim_end_matches('/');
     let response = client
@@ -157,9 +179,7 @@ pub async fn fetch_credentials_with(
         )));
     }
     if matches!(status.as_u16(), 401 | 403) {
-        return Err(FetchError::Refused(format!(
-            "the account server refused Link credentials (HTTP {status}); sign in again"
-        )));
+        return Ok(Issuance::Denied(status));
     }
     if !status.is_success() {
         return Err(FetchError::Transient(format!(
@@ -171,7 +191,7 @@ pub async fn fetch_credentials_with(
         .await
         .map_err(|error| FetchError::Transient(format!("unreadable Link credentials: {error}")))?;
     credentials.validate().map_err(FetchError::Refused)?;
-    Ok(credentials)
+    Ok(Issuance::Granted(credentials))
 }
 
 #[cfg(test)]

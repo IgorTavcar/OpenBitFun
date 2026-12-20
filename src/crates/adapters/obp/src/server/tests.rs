@@ -26,6 +26,9 @@ impl ObpBackend for FakeBackend {
                 "echo" | "open_workspace" | "account_delete_device" => {
                     Ok(json!({ "command": command, "args": args }))
                 }
+                "remote_desktop_set_unlock"
+                | "remote_desktop_unlock_status"
+                | "remote_desktop_local_setup" => Ok(json!({ "called": command })),
                 "emit" => {
                     let count = args["count"].as_u64().unwrap_or(1);
                     for index in 0..count {
@@ -292,6 +295,78 @@ async fn resume_replays_after_last_seq_and_a_foreign_instance_is_told_to_rehydra
 }
 
 #[tokio::test]
+async fn web_owner_unlock_settings_require_direct_loopback() {
+    let harness = harness(ConnectionLimits::default(), None).await;
+    let addr = harness.server.loopback_addr().unwrap();
+    let mut cases = vec![(None, false), (None, true)];
+    if let Some(ip) = super::detect_lan_ipv4() {
+        cases.push((Some(ip), false));
+    }
+    for (source, via_proxy) in cases {
+        let stream = if let Some(ip) = source {
+            // Where the OS supports a non-loopback source for a connection to
+            // 127.0.0.1, exercise a real LAN peer address without exposing a
+            // server on the LAN. The HTTP unit test also covers this case.
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            if socket.bind((ip, 0).into()).is_err() {
+                continue;
+            }
+            let Ok(Ok(stream)) =
+                tokio::time::timeout(Duration::from_secs(1), socket.connect(addr)).await
+            else {
+                continue;
+            };
+            assert!(!stream.local_addr().unwrap().ip().is_loopback());
+            eprintln!("Testing a non-loopback peer on a loopback-only listener");
+            stream
+        } else {
+            TcpStream::connect(addr).await.unwrap()
+        };
+        let mut request = format!("ws://{addr}/obp").into_client_request().unwrap();
+        request.headers_mut().insert(
+            "authorization",
+            format!("Bearer {}", harness.server.owner_token())
+                .parse()
+                .unwrap(),
+        );
+        if via_proxy {
+            request
+                .headers_mut()
+                .insert("forwarded", "for=192.168.1.23".parse().unwrap());
+        }
+        let (mut socket, _) =
+            tokio_tungstenite::client_async(request, MaybeTlsStream::Plain(stream))
+                .await
+                .unwrap();
+        assert_eq!(
+            hello(&mut socket, json!({})).await["result"]["scope"],
+            "owner"
+        );
+        for (id, command) in [
+            (1, "remote_desktop_unlock_status"),
+            (2, "remote_desktop_set_unlock"),
+            (4, "remote_desktop_local_setup"),
+            (3, "echo"),
+        ] {
+            let args = json!({"request": {"enabled": false}});
+            send(
+                &mut socket,
+                json!({ "jsonrpc": "2.0", "id": id, "method": "call", "params": { "command": command, "args": args } }),
+            ).await;
+            let frame = response(&mut socket, id, &mut Vec::new()).await;
+            if command == "echo" {
+                assert_eq!(frame["result"]["command"], command);
+            } else if via_proxy || source.is_some() {
+                assert_eq!(frame["error"]["code"], -32003);
+                assert_eq!(frame["error"]["data"]["scope"], "owner");
+            } else {
+                assert_eq!(frame["result"]["called"], command);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn loopback_requires_the_owner_token_a_local_host_and_the_same_origin() {
     let harness = harness(ConnectionLimits::default(), None).await;
     let addr = harness.server.loopback_addr().unwrap();
@@ -472,6 +547,20 @@ async fn mesh_pairing_scopes_and_revocation() {
         response(&mut socket, 2, &mut events).await["error"]["code"],
         -32003
     );
+    for (id, command) in [
+        (4, "remote_desktop_unlock_status"),
+        (5, "remote_desktop_set_unlock"),
+        (6, "remote_desktop_local_setup"),
+    ] {
+        send(
+            &mut socket,
+            json!({ "jsonrpc": "2.0", "id": id, "method": "call", "params": { "command": command } }),
+        ).await;
+        assert_eq!(
+            response(&mut socket, id, &mut events).await["error"]["code"],
+            -32003
+        );
+    }
     // Proxied commands run.
     send(&mut socket, json!({ "jsonrpc": "2.0", "id": 3, "method": "call", "params": { "command": "open_workspace", "args": {} } })).await;
     assert!(response(&mut socket, 3, &mut events).await["result"].is_object());

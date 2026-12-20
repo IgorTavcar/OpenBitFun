@@ -60,6 +60,8 @@ const EMBEDDED_SDK_PACKAGES = new Map([
 const EMBEDDED_SDK_NAMES = new Set(Array.from(EMBEDDED_SDK_PACKAGES.values(), (pkg) => pkg.name));
 
 const VENDORED_EXTERNAL_PACKAGES = new Map([
+  ['third_party/glass/Cargo.toml', { name: 'glass-media', version: '0.24.1' }],
+  ['third_party/glass/gst/Cargo.toml', { name: 'glass-gst', version: '0.24.1' }],
   ...EMBEDDED_SDK_PACKAGES,
   ['third_party/screenshots/Cargo.toml', { name: 'screenshots', version: '0.8.10' }],
   // OpenBitFun Link: the modified EasyTier v2.7.1 library crates (LGPL-3.0;
@@ -586,6 +588,8 @@ const THIRD_PARTY_CAPABILITY_PROFILES = new Map([
       ['openbitfun-core', dependencyProfile(['json'], { optional: true })],
       // Desktop's backend-protocol listener (OBP over WebSocket, loopback and LAN).
       ['openbitfun-desktop', dependencyProfile(['json', 'ws'])],
+      // Ephemeral viewer socket, loopback only, built exclusively with the media helper.
+      ['openbitfun-rd-stream', dependencyProfile(['json', 'ws'], { optional: true })],
       // Browser gateway: sign-in JSON API and the WebSocket byte pipe.
       ['openbitfun-link-gateway', dependencyProfile(['json', 'ws'])],
       // Cloud agent: health and first-use JSON routes, the entries' WebSocket.
@@ -649,6 +653,10 @@ const THIRD_PARTY_CAPABILITY_PROFILES = new Map([
         useDefaultFeatures: false,
       })],
       // Remote Desktop clipboard channel encodes/decodes lossless PNG screenshots only.
+      ['openbitfun-rd-stream', dependencyProfile(['jpeg', 'png'], {
+        optional: true,
+        useDefaultFeatures: false,
+      })],
       ['openbitfun-remote-desktop', dependencyProfile(['png'], {
         optional: true,
         useDefaultFeatures: false,

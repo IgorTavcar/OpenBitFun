@@ -94,6 +94,9 @@ jobs:
           done < <(git ls-files -z '*.sh' '*.bash')
           exit "$rc"
 
+      - name: Check remote desktop viewer input, audio and decoders
+        run: node --test third_party/glass/tests/viewer-*.test.mjs
+
       - name: Verify release contracts
         run: node --test scripts/release-channel.test.mjs scripts/tauri-release-manifest.test.mjs scripts/linux-binaries-manifest.test.mjs scripts/ci/native-release-tooling.test.mjs scripts/ci/rust-release-cache.test.mjs
 
@@ -316,6 +319,11 @@ jobs:
       # Interactive delivery fixtures remain explicitly ignored.
       - name: Run shared Computer Use provider regressions
         run: cargo test --locked -p openbitfun-computer-use --lib
+
+      # Interactive sign-in and privileged service installation require an
+      # isolated VM. The default suites only use temporary profiles and IPC.
+      - name: Check remote desktop sessions, transfers and revocation
+        run: cargo test --locked -p openbitfun-remote-desktop --features host,viewer --lib -- --test-threads=1
 
       - name: Run product-control domain and delivery-profile contracts
         shell: bash

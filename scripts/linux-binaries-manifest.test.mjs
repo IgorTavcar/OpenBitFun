@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
+import { makeReleaseArchives } from './cli/release-fixture.mjs';
 
 const repoRoot = path.resolve(import.meta.dirname, '..');
 
@@ -58,15 +59,13 @@ test('CLI preparation checks all five archive names and hashes, including Window
     'scripts/cli/prepare-release.sh', assets, '2.0.0', 'v2.0.0', 'example/OpenBitFun',
   ], { cwd: repoRoot, encoding: 'utf8', windowsHide: true, env: { ...process.env, OPENBITFUN_SIGNING_KEY: '' } });
   const expected = [];
+  makeReleaseArchives(assets, '2.0.0');
   for (const suffix of ['linux-arm64.tar.gz', 'linux-x64.tar.gz', 'macos-arm64.tar.gz', 'macos-x64.tar.gz', 'windows-x64.zip']) {
     const name = `OpenBitFun-CLI-2.0.0-${suffix}`;
     const file = path.join(assets, name);
-    const line = `${createHash('sha256').update(name).digest('hex')}  ${name}`;
+    const line = `${createHash('sha256').update(fs.readFileSync(file)).digest('hex')}  ${name}`;
     expected.push(line);
-    fs.writeFileSync(file, name);
     fs.writeFileSync(`${file}.sha256`, line + (name.endsWith('.zip') ? '\r\n' : '\n'));
-    fs.writeFileSync(`${file}.sig`, 'archive signature');
-    fs.writeFileSync(`${file}.sha256.sig`, 'checksum signature');
   }
   const result = prepare();
   assert.equal(result.status, 0, result.stderr);

@@ -10,13 +10,8 @@ use openbitfun_link::{
     MESH_SUNSHINE_PORT_LAST,
 };
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
+mod support;
+use support::free_port;
 
 fn random_hex(bytes: usize) -> String {
     let mut raw = vec![0u8; bytes];

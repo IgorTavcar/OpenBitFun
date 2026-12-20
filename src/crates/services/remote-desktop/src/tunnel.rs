@@ -182,9 +182,8 @@ impl Drop for HostSunshineTunnel {
     }
 }
 
-/// Host-side Link virtual TCP listener forwarding `virtual_port` (inside the Sunshine
-/// whitelist range) directly to the host's loopback `moonlight-web` HTTP/WS server so mobile
-/// controllers (iOS / Android / HarmonyOS) can stream over a single EasyTier TCP tunnel.
+/// Forward the host viewer over Link. New media sessions pace the outbound
+/// stream. Legacy Moonlight-Web keeps its original forwarding behavior.
 pub struct HostViewerTcpTunnel {
     local_target_port: u16,
     shutdown_tx: watch::Sender<bool>,
@@ -192,12 +191,22 @@ pub struct HostViewerTcpTunnel {
 }
 
 impl HostViewerTcpTunnel {
+    #[cfg(test)]
+    pub(crate) fn test_tunnel() -> Self {
+        Self {
+            local_target_port: 0,
+            shutdown_tx: watch::channel(false).0,
+            task: None,
+        }
+    }
+
     pub async fn start(
         link: Arc<Link>,
         virtual_port: u16,
         local_target_port: u16,
     ) -> Result<Self, String> {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let paced = crate::ports::STREAM_SLOTS.contains(&virtual_port);
         let mut listener = link.bind_tcp(virtual_port, BIND_TIMEOUT).await?;
         let task = tokio::spawn(async move {
             loop {
@@ -222,10 +231,15 @@ impl HostViewerTcpTunnel {
                                     tokio::select! {
                                         biased;
                                         _ = conn_rx.changed() => {}
-                                        _ = tokio::io::copy_bidirectional(
-                                            &mut link_stream,
-                                            &mut local,
-                                        ) => {}
+                                        _ = async {
+                                            if paced {
+                                                tokio::io::copy_bidirectional(
+                                                    &mut crate::burst::Paced::media(link_stream), &mut local,
+                                                ).await
+                                            } else {
+                                                tokio::io::copy_bidirectional(&mut link_stream, &mut local).await
+                                            }
+                                        } => {}
                                     }
                                 }
                                 Err(err) => {

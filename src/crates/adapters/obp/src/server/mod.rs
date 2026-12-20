@@ -465,16 +465,14 @@ impl ObpServer {
         Some(format!("{base}?token={token}"))
     }
 
-    fn spawn_server<L>(
+    fn spawn_server(
         self: &Arc<Self>,
-        listener: L,
+        listener: tokio::net::TcpListener,
         kind: http::ListenerKind,
-    ) -> oneshot::Sender<()>
-    where
-        L: axum::serve::Listener<Addr = SocketAddr>,
-    {
+    ) -> oneshot::Sender<()> {
         let (shutdown, stopped) = oneshot::channel::<()>();
-        let router = http::router(Arc::clone(self), kind);
+        let router = http::router(Arc::clone(self), kind)
+            .into_make_service_with_connect_info::<SocketAddr>();
         tokio::spawn(async move {
             let served = axum::serve(listener, router)
                 .with_graceful_shutdown(async move {

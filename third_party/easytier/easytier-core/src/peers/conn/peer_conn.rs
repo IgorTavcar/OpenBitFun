@@ -1514,9 +1514,9 @@ impl PeerConn {
             self.sink.send(msg).await
         } else {
             let result = self.sink.try_send(msg);
-            if result.is_ok() && self.sink.ordinary_queue_is_full() {
-                // Let the writer run before a ready producer fills the next
-                // turn with drops. Do not wait for capacity or retry the item.
+            if result.is_ok() && self.sink.ordinary_queue_needs_yield() {
+                // Yield at the original watermark even when a data burst
+                // fits. Do not wait for capacity or retry the item.
                 tokio::task::yield_now().await;
             }
             result
@@ -1700,7 +1700,7 @@ mod tests {
             };
             // Pre-fill without yielding to the writer, then exercise the
             // connection's admission policy with its ordinary queue full.
-            for _ in 0..32 {
+            for _ in 0..crate::tunnel::mpsc::CONNECTION_QUEUE {
                 conn.sink.try_send(packet(PacketType::Data)).unwrap();
             }
             let session = Arc::new(PeerSession::new(

@@ -9,6 +9,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::dto::*;
+use crate::remote_desktop::is_local_desktop_setting;
 use crate::remote_surface::{
     fleet_route, is_fleet_verb, owner_key_value, FleetEntity, FleetRoute, PeerHostCapability,
 };
@@ -619,6 +620,11 @@ impl FleetCallRefusal {
             Self::DeviceOutdated { device_id } => {
                 format!("{device_id} must be updated before it can be operated from here")
             }
+            Self::NestedCall { command } if is_local_desktop_setting(command) => {
+                format!(
+                    "'{command}' requires a direct local call and cannot be wrapped in fleet_call"
+                )
+            }
             Self::NestedCall { command } => {
                 format!("'{command}' is a fleet verb and cannot be wrapped in fleet_call")
             }
@@ -641,7 +647,7 @@ pub enum FleetCallVerdict {
 
 /// Decide a `fleet_call` on the runtime host `self_device_id`.
 ///
-/// Order: fleet verbs are refused (`fleet_nested_call`); `EntryLocal`
+/// Order: fleet verbs and device login settings cannot be nested. Other `EntryLocal`
 /// commands without a foreign target run here; the target is the given one
 /// (checked against the owner of a `ByOwner` id, never silently replaced) or
 /// the single indexed owner; a target that is this host runs here; any other
@@ -652,7 +658,9 @@ pub fn fleet_call_verdict(
     index: &dyn FleetOwnerIndex,
 ) -> FleetCallVerdict {
     let command = request.command.as_str();
-    if is_fleet_verb(command) {
+    // Refuse before resolving even an explicit remote target: the remote
+    // machine must never receive credentials merely to reject the command.
+    if is_fleet_verb(command) || is_local_desktop_setting(command) {
         return FleetCallVerdict::Refuse(FleetCallRefusal::NestedCall {
             command: command.to_string(),
         });
@@ -1573,6 +1581,31 @@ mod tests {
             FleetCallVerdict::Forward { target: "b".into() },
             "the other device answers with its own refusal"
         );
+    }
+
+    #[test]
+    fn unlock_settings_cannot_be_routed_even_to_an_explicit_peer() {
+        for command in [
+            "remote_desktop_set_unlock",
+            "remote_desktop_unlock_status",
+            "remote_desktop_local_setup",
+        ] {
+            for target in [None, Some("a"), Some("b"), Some("off")] {
+                let request = call(
+                    target,
+                    command,
+                    json!({"request": {"password": "test-only"}}),
+                );
+                assert!(!format!("{request:?}").contains("test-only"));
+                let wire = serde_json::to_value(&request).unwrap();
+                assert_eq!(wire["args"]["request"]["password"], "test-only");
+                let decision = fleet_call_verdict("a", &request, &index());
+                assert!(matches!(
+                    decision,
+                    FleetCallVerdict::Refuse(FleetCallRefusal::NestedCall { .. })
+                ));
+            }
+        }
     }
 
     #[test]

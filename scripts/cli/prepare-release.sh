@@ -27,5 +27,5 @@ bash scripts/sign-release-assets.sh "${archives[@]}" "${checksums[@]}"
 for family in linux cli; do
   node "scripts/generate-${family}-binaries-manifest.mjs" \
     --assets-dir "$assets" --version "$version" --tag "$tag" --repo "$repo" \
-    --require-signatures --out "$assets/$family-binaries-v1.json"
+    --require-signatures --require-remote-desktop --out "$assets/$family-binaries-v1.json"
 done

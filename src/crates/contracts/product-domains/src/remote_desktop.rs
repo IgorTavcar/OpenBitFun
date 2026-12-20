@@ -1,11 +1,20 @@
 //! Stable contracts for multi-device Remote Desktop over OpenBitFun Link
-//! (managed Sunshine host + Moonlight-Web viewer sidecars + full-duplex clipboard/file channel).
+//! (negotiated media engine and independent clipboard/file channel).
 
 use serde::{Deserialize, Serialize};
 
 /// Capability advertised in OBP `hello` / `/obp/mesh/info` when a host supports
 /// Remote Desktop signaling and media.
 pub const REMOTE_DESKTOP_CAPABILITY: &str = "remote_desktop_v1";
+
+/// Keep OS permission prompts and saved-login settings on the local device.
+/// Do not forward them even for a peer to reject.
+pub fn is_local_desktop_setting(command: &str) -> bool {
+    matches!(
+        command,
+        "remote_desktop_set_unlock" | "remote_desktop_unlock_status" | "remote_desktop_local_setup"
+    )
+}
 
 /// Event emitted to the controlled device's own UI (`owner` scope only) when an
 /// incoming remote desktop session starts, updates, or stops.
@@ -19,6 +28,8 @@ pub enum RemoteDesktopCodec {
     #[default]
     Hevc,
     Av1,
+    /// Display-only codec reported after a WebCodecs fallback.
+    Jpeg,
 }
 
 impl RemoteDesktopCodec {
@@ -27,6 +38,7 @@ impl RemoteDesktopCodec {
             Self::H264 => "h264",
             Self::Hevc => "hevc",
             Self::Av1 => "av1",
+            Self::Jpeg => "jpeg",
         }
     }
 }
@@ -38,6 +50,8 @@ pub enum RemoteDesktopTransportMode {
     /// Sunshine host + Moonlight-Web viewer tunneled over OpenBitFun Link virtual TCP/UDP.
     #[default]
     SunshineMoonlight,
+    /// Per-session Glass media helper over an authenticated Link stream.
+    GlassLink,
 }
 
 /// Link route tier driving adaptive UI indicators.
@@ -68,6 +82,16 @@ pub struct RemoteDesktopDisplayInfo {
     pub origin_y: i32,
 }
 
+/// Bounds for a single mobile clipboard control message, including room
+/// for JSON escaping and base64. Desktop streaming uses its own framing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteDesktopClipboardLimits {
+    pub max_image_bytes: u32,
+    /// UTF-16 code units as reported by the controller's native JS string.
+    pub max_text_units: u32,
+}
+
 /// Host capabilities reported before or during session setup.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -83,6 +107,8 @@ pub struct RemoteDesktopCapabilities {
     pub supports_444: bool,
     pub supports_audio: bool,
     pub supports_clipboard: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mobile_clipboard_limits: Option<RemoteDesktopClipboardLimits>,
     pub supports_virtual_display: bool,
     pub supports_privacy_screen: bool,
     pub supports_link_udp: bool,
@@ -94,6 +120,12 @@ pub struct RemoteDesktopCapabilities {
     /// `true` when this host can run `moonlight-web` locally and expose it over Link
     /// for mobile controllers (iOS / Android / HarmonyOS).
     pub supports_host_viewer: bool,
+    /// Advertise separately. Older peers only understand the v1 transport enum.
+    pub supports_glass_link: bool,
+    /// Optional, session-scoped file exchange independent of automatic clipboard sync.
+    pub supports_file_transfer: bool,
+    /// An explicit lock of the host's current interactive login, confirmed by the OS.
+    pub supports_lock_and_disconnect: bool,
     /// `true` when the user opted in to "Allow unlocking this device" with a locally stored
     /// login password on this host.
     pub allow_unlock_device: bool,
@@ -106,6 +138,29 @@ pub struct RemoteDesktopCapabilities {
 #[serde(rename_all = "camelCase", default)]
 pub struct RemoteDesktopCapabilitiesRequest {
     pub include_displays: bool,
+}
+
+/// Only a deliberate action in local device settings may ask the OS for access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteDesktopSetupAction {
+    Check,
+    RequestScreen,
+    RequestInput,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteDesktopLocalSetupRequest {
+    pub action: RemoteDesktopSetupAction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteDesktopLocalSetupStatus {
+    Ready,
+    NeedsScreen,
+    NeedsInput,
+    PortalConsent,
 }
 
 fn default_bitrate_kbps() -> u32 {
@@ -131,6 +186,8 @@ pub struct RemoteDesktopSessionConfig {
     pub transport_mode: RemoteDesktopTransportMode,
     /// When `true`, viewer prefers mapping macOS Cmd <-> Windows/Linux Ctrl.
     pub swap_cmd_ctrl: bool,
+    /// A view-only session cannot inject input, unlock, or access either clipboard.
+    pub view_only: bool,
 }
 
 impl Default for RemoteDesktopSessionConfig {
@@ -149,6 +206,7 @@ impl Default for RemoteDesktopSessionConfig {
             virtual_display: false,
             transport_mode: RemoteDesktopTransportMode::SunshineMoonlight,
             swap_cmd_ctrl: false,
+            view_only: false,
         }
     }
 }
@@ -167,6 +225,8 @@ pub struct RemoteDesktopOpenRequest {
     /// runs `moonlight-web` against its own loopback Sunshine and exposes it on Link virtual
     /// TCP port `host_viewer_port`.
     pub host_viewer: bool,
+    /// A v1 peer ignores this field. Do not send a new enum variant in an offer.
+    pub offer_glass_link: bool,
     pub config: RemoteDesktopSessionConfig,
 }
 
@@ -178,10 +238,9 @@ pub struct RemoteDesktopOpenResponse {
     pub transport_mode: RemoteDesktopTransportMode,
     /// Active Sunshine base HTTP port on the host (offsets: HTTPS `-5`, WebUI `+1`, Video `+9`, Control `+10`, Audio `+11`, RTSP `+21`).
     pub sunshine_base_port: Option<u16>,
-    /// EasyTier virtual TCP port serving host-side `moonlight-web` when `host_viewer` was requested.
+    /// Link TCP endpoint for the negotiated viewer.
     pub host_viewer_port: Option<u16>,
-    /// Authenticated path (`/api/session-login?token=...&redirect=...`) to open on the
-    /// controller's local TCP tunnel mapped to `host_viewer_port`.
+    /// Private, session-scoped path for the controller's loopback tunnel.
     pub host_viewer_path: Option<String>,
     /// EasyTier virtual TCP port serving the full-duplex bidirectional clipboard & file transfer
     /// channel (text, PNG images, and arbitrarily large files/folders).
@@ -216,7 +275,7 @@ impl std::fmt::Debug for RemoteDesktopOpenResponse {
 }
 
 /// Control action sent to an active host session (`remote_desktop_control`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "action")]
 pub enum RemoteDesktopControlAction {
     /// Completes zero-PIN pairing against the host's loopback-only Sunshine WebUI.
@@ -230,6 +289,10 @@ pub enum RemoteDesktopControlAction {
     /// Unlocks the controlled host using its locally stored device password (only when the
     /// host has opted in to "Allow unlocking this device").
     Unlock,
+    /// One explicit controller action. An ordinary close never requests a lock.
+    LockAndDisconnect,
+    /// Establish the mobile clipboard revision without disclosing earlier content.
+    ClipboardCursor,
     /// Reads the controlled host's OS clipboard (text or PNG image) if its sequence is newer than
     /// `since_seq` (used by mobile controllers; desktop controllers stream text, images, and files
     /// over `clipboard_port`).
@@ -237,7 +300,8 @@ pub enum RemoteDesktopControlAction {
         #[serde(default, rename = "sinceSeq")]
         since_seq: u64,
     },
-    /// Writes UTF-8 text or a PNG image from a mobile controller onto the controlled host's OS clipboard.
+    /// Writes UTF-8 text or an image from a mobile controller. The legacy PNG field
+    /// also accepts JPEG and GIF from native phone pasteboards on a Glass Link host.
     SetClipboard {
         #[serde(default)]
         text: Option<String>,
@@ -246,6 +310,151 @@ pub enum RemoteDesktopControlAction {
     },
     /// Enables or pauses bidirectional clipboard & file synchronization for this session.
     SetClipboardSync { enabled: bool },
+    /// Explicit, user-initiated transfers. The target never accepts a host path.
+    FileTransfer {
+        #[serde(rename = "transferId")]
+        transfer_id: String,
+        request: RemoteDesktopFileAction,
+    },
+}
+
+impl std::fmt::Debug for RemoteDesktopControlAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::SubmitPairPin { .. } => "SubmitPairPin",
+            Self::GetStats => "GetStats",
+            Self::Unlock => "Unlock",
+            Self::LockAndDisconnect => "LockAndDisconnect",
+            Self::ClipboardCursor => "ClipboardCursor",
+            Self::GetClipboard { .. } => "GetClipboard",
+            Self::SetClipboard { .. } => "SetClipboard",
+            Self::SetClipboardSync { .. } => "SetClipboardSync",
+            Self::FileTransfer { .. } => "FileTransfer",
+        })
+    }
+}
+
+/// A chunk is acknowledged by its absolute byte offset. An id is scoped to
+/// one active desktop session. No controller-supplied path is interpreted on a peer.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", rename_all_fields = "camelCase")]
+pub enum RemoteDesktopFileAction {
+    Begin {
+        name: String,
+        total_bytes: u64,
+    },
+    Append {
+        offset: u64,
+        content_base64: String,
+    },
+    Publish {
+        sha256: String,
+    },
+    /// A snapshot of files copied on the controlled desktop since attachment.
+    Offer,
+    Read {
+        offset: u64,
+        /// A zero value requests the legacy maximum.
+        #[serde(default)]
+        max_bytes: u32,
+    },
+    Release,
+}
+
+impl std::fmt::Debug for RemoteDesktopFileAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Begin { .. } => "Begin",
+            Self::Append { .. } => "Append",
+            Self::Publish { .. } => "Publish",
+            Self::Offer => "Offer",
+            Self::Read { .. } => "Read",
+            Self::Release => "Release",
+        })
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RemoteDesktopFileReceipt {
+    pub transfer_id: String,
+    pub name: String,
+    pub total_bytes: u64,
+    pub next_offset: u64,
+    pub complete: bool,
+    /// Advertised on Begin/Offer only. Missing means one outstanding chunk.
+    /// Larger windows require exact replay of every non-final chunk in flight.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_in_flight: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_base64: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+impl std::fmt::Debug for RemoteDesktopFileReceipt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteDesktopFileReceipt")
+            .field("next_offset", &self.next_offset)
+            .field("total_bytes", &self.total_bytes)
+            .field("complete", &self.complete)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Native desktop file selection stays on the controller, even in a peer workspace.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteDesktopLocalTransferRequest {
+    pub viewer_id: String,
+    pub operation: RemoteDesktopLocalTransferAction,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum RemoteDesktopLocalTransferAction {
+    Send { paths: Vec<String> },
+    Receive,
+    Status,
+    Pause,
+    Resume,
+    Cancel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteDesktopTransferPhase {
+    #[default]
+    Preparing,
+    Transferring,
+    Paused,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RemoteDesktopTransferStatus {
+    pub phase: RemoteDesktopTransferPhase,
+    pub name: String,
+    pub total_bytes: u64,
+    pub transferred_bytes: u64,
+    pub notice: Option<String>,
+    /// Controller-local only. Set by the native desktop after successfully
+    /// publishing into Downloads, never populated from a peer receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_path: Option<String>,
+}
+
+impl std::fmt::Debug for RemoteDesktopTransferStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteDesktopTransferStatus")
+            .field("phase", &self.phase)
+            .field("total_bytes", &self.total_bytes)
+            .field("transferred_bytes", &self.transferred_bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Request for `remote_desktop_control`.
@@ -257,7 +466,7 @@ pub struct RemoteDesktopControlRequest {
 }
 
 /// Response from `remote_desktop_control`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RemoteDesktopControlResponse {
     pub ok: bool,
@@ -269,6 +478,19 @@ pub struct RemoteDesktopControlResponse {
     pub clipboard_image_png_base64: Option<String>,
     pub clipboard_seq: Option<u64>,
     pub clipboard_changed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transfer: Option<RemoteDesktopFileReceipt>,
+}
+
+impl std::fmt::Debug for RemoteDesktopControlResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteDesktopControlResponse")
+            .field("ok", &self.ok)
+            .field("clipboard_seq", &self.clipboard_seq)
+            .field("clipboard_changed", &self.clipboard_changed)
+            .field("transfer", &self.transfer)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Request for `remote_desktop_close`.
@@ -300,9 +522,14 @@ pub struct RemoteDesktopStats {
     pub height: u32,
     pub route_tier: RemoteDesktopRouteTier,
     pub transport_mode: RemoteDesktopTransportMode,
+    /// Null for older peers which did not expose the active encoder.
+    pub hardware_encoder: Option<bool>,
     pub encode_ms: f32,
     pub decode_ms: f32,
     pub frames_encoded: u64,
+    pub frames_presented: u64,
+    pub frames_dropped: u64,
+    pub target_kbps: u32,
     pub frames_skipped_idle: u64,
     pub secure_desktop_active: bool,
     pub audio_enabled: bool,
@@ -314,6 +541,9 @@ pub struct RemoteDesktopStats {
 #[serde(rename_all = "camelCase", default)]
 pub struct RemoteDesktopHostSessionInfo {
     pub session_id: String,
+    /// Older 2.0 hosts did not distinguish observation from control.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub view_only: Option<bool>,
     pub controller_name: String,
     pub controller_device_id: Option<String>,
     pub started_at_ms: u64,
@@ -337,17 +567,18 @@ pub struct RemoteDesktopHostStatusResponse {
 pub struct RemoteDesktopLocalViewerOpenRequest {
     pub target_device_id: String,
     pub target_device_name: String,
+    pub offer_glass_link: bool,
     pub config: RemoteDesktopSessionConfig,
 }
 
 /// Response from `remote_desktop_local_viewer_open`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RemoteDesktopLocalViewerOpenResponse {
     pub viewer_id: String,
     pub session_id: String,
-    /// Authenticated loopback Moonlight-Web URL (`http://127.0.0.1:<port>/api/session-login?...`)
-    /// loaded inside the standalone NSH OS window `<WebView>`.
+    /// Private session URL served at the controller's loopback address.
+    /// Never log the fragment or the legacy login parameters.
     pub viewer_url: String,
     pub transport_mode: RemoteDesktopTransportMode,
     pub route_tier: RemoteDesktopRouteTier,
@@ -361,6 +592,18 @@ pub struct RemoteDesktopLocalViewerOpenResponse {
     pub allow_unlock_device: bool,
     /// `true` when the native Rust Link clipboard & file channel is active for this viewer.
     pub clipboard_channel_connected: bool,
+    pub supports_file_transfer: bool,
+    pub supports_lock_and_disconnect: bool,
+}
+
+impl std::fmt::Debug for RemoteDesktopLocalViewerOpenResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteDesktopLocalViewerOpenResponse")
+            .field("viewer_id", &self.viewer_id)
+            .field("transport_mode", &self.transport_mode)
+            .field("route_tier", &self.route_tier)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Response from `remote_desktop_unlock_status` (`ControllerLocal`).
@@ -412,6 +655,13 @@ impl std::fmt::Debug for RemoteDesktopSetUnlockRequest {
     }
 }
 
+/// A controller-local intent, scoped to the current native viewer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteDesktopLocalPreparePasteRequest {
+    pub viewer_id: String,
+}
+
 /// Request for `remote_desktop_local_viewer_close` (`ControllerLocal`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -431,8 +681,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn host_indicator_preserves_unknown_access_from_older_peers() {
+        let mut info: RemoteDesktopHostSessionInfo =
+            serde_json::from_str(r#"{"sessionId":"previous"}"#).unwrap();
+        assert_eq!(info.view_only, None);
+        assert!(serde_json::to_value(&info)
+            .unwrap()
+            .get("viewOnly")
+            .is_none());
+        for access in [false, true] {
+            info.view_only = Some(access);
+            let wire = serde_json::to_value(&info).unwrap();
+            assert_eq!(wire["viewOnly"], access);
+            assert_eq!(
+                serde_json::from_value::<RemoteDesktopHostSessionInfo>(wire).unwrap(),
+                info
+            );
+        }
+    }
+
+    #[test]
+    fn transfer_window_is_an_optional_peer_capability() {
+        let mut receipt: RemoteDesktopFileReceipt =
+            serde_json::from_str(r#"{"name":"old","totalBytes":128}"#).unwrap();
+        assert_eq!(receipt.max_in_flight, None);
+        assert!(serde_json::to_value(&receipt)
+            .unwrap()
+            .get("maxInFlight")
+            .is_none());
+        receipt.max_in_flight = Some(3);
+        let wire = serde_json::to_value(&receipt).unwrap();
+        assert_eq!(wire["maxInFlight"], 3);
+        assert_eq!(
+            serde_json::from_value::<RemoteDesktopFileReceipt>(wire).unwrap(),
+            receipt
+        );
+    }
+
+    #[test]
+    fn transfer_destination_is_optional_and_never_round_trips_in_peer_receipts() {
+        let old: RemoteDesktopTransferStatus =
+            serde_json::from_str(r#"{"phase":"completed","name":"file"}"#).unwrap();
+        assert!(old.destination_path.is_none());
+        assert!(serde_json::to_value(old)
+            .unwrap()
+            .get("destinationPath")
+            .is_none());
+        let mut forged = serde_json::to_value(RemoteDesktopFileReceipt::default()).unwrap();
+        forged["destinationPath"] = serde_json::json!("/peer/private");
+        let receipt: RemoteDesktopFileReceipt = serde_json::from_value(forged).unwrap();
+        assert!(serde_json::to_value(receipt)
+            .unwrap()
+            .get("destinationPath")
+            .is_none());
+    }
+
+    #[test]
     fn open_request_defaults_to_hevc_1080p_15fps_4mbps() {
         let parsed: RemoteDesktopOpenRequest = serde_json::from_str("{}").unwrap();
+        assert!(!parsed.offer_glass_link);
+        assert!(!parsed.config.view_only);
         assert_eq!(parsed.config.max_width, 1920);
         assert_eq!(parsed.config.max_height, 1080);
         assert_eq!(parsed.config.target_fps, 15);
@@ -443,6 +751,53 @@ mod tests {
             RemoteDesktopTransportMode::SunshineMoonlight
         );
         assert!(parsed.config.enable_clipboard);
+    }
+
+    #[test]
+    fn glass_is_an_additive_offer_and_a_negotiated_reply() {
+        let old: RemoteDesktopCapabilities =
+            serde_json::from_str(r#"{"supported":true,"supportsHostViewer":true}"#).unwrap();
+        assert!(!old.supports_glass_link);
+        let offer = RemoteDesktopOpenRequest {
+            offer_glass_link: true,
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(&offer).unwrap();
+        assert_eq!(wire["offerGlassLink"], true);
+        assert_eq!(wire["config"]["transportMode"], "sunshine_moonlight");
+        let accepted = RemoteDesktopOpenResponse {
+            transport_mode: RemoteDesktopTransportMode::GlassLink,
+            host_viewer_path: Some("/#private".into()),
+            clipboard_token: Some("private".into()),
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(&accepted).unwrap();
+        assert_eq!(wire["transportMode"], "glass_link");
+        assert_eq!(accepted, serde_json::from_value(wire).unwrap());
+        assert!(!format!("{accepted:?}").contains("private"));
+        let viewer = RemoteDesktopLocalViewerOpenResponse {
+            viewer_url: "http://127.0.0.1:3000/#private".into(),
+            ..Default::default()
+        };
+        assert!(!format!("{viewer:?}").contains("private"));
+    }
+
+    #[test]
+    fn lock_requires_a_new_control_and_explicit_capability() {
+        let caps: RemoteDesktopCapabilities =
+            serde_json::from_str(r#"{"supportsGlassLink":true,"allowUnlockDevice":true}"#).unwrap();
+        assert!(!caps.supports_lock_and_disconnect);
+        let viewer: RemoteDesktopLocalViewerOpenResponse =
+            serde_json::from_str(r#"{"allowUnlockDevice":true}"#).unwrap();
+        assert!(!viewer.supports_lock_and_disconnect);
+        let cmd: RemoteDesktopControlRequest =
+            serde_json::from_str(r#"{"sessionId":"a","control":{"action":"lock_and_disconnect"}}"#)
+                .unwrap();
+        assert_eq!(cmd.control, RemoteDesktopControlAction::LockAndDisconnect);
+        assert_eq!(
+            serde_json::to_value(cmd).unwrap()["control"]["action"],
+            "lock_and_disconnect"
+        );
     }
 
     #[test]
@@ -506,6 +861,37 @@ mod tests {
 
     #[test]
     fn sensitive_fields_are_redacted_in_debug() {
+        for control in [
+            RemoteDesktopControlAction::SubmitPairPin {
+                pin: "fixture-secret-pin".into(),
+                client_name: Some("fixture-secret-name".into()),
+            },
+            RemoteDesktopControlAction::SetClipboard {
+                text: Some("fixture-secret-copy".into()),
+                image_png_base64: Some("fixture-secret-photo".into()),
+            },
+        ] {
+            let request = RemoteDesktopControlRequest {
+                session_id: "rd-test".into(),
+                control,
+            };
+            assert!(!format!("{request:?}").contains("fixture-secret"));
+            assert!(serde_json::to_string(&request)
+                .unwrap()
+                .contains("fixture-secret"));
+        }
+        let reply = RemoteDesktopControlResponse {
+            clipboard_text: Some("fixture-secret-text".into()),
+            clipboard_image_png_base64: Some("fixture-secret-image".into()),
+            ..Default::default()
+        };
+        assert!(!format!("{reply:?}").contains("fixture-secret"));
+        let status = RemoteDesktopTransferStatus {
+            name: "fixture-secret-filename".into(),
+            destination_path: Some("fixture-secret-directory".into()),
+            ..Default::default()
+        };
+        assert!(!format!("{status:?}").contains("fixture-secret"));
         let req = RemoteDesktopSetUnlockRequest {
             enabled: true,
             password: Some("super-secret-pass".to_string()),

@@ -145,6 +145,7 @@ jobs:
           # Jammy runners may have conflicting LLVM libunwind development files.
           sudo apt-get install -y --no-install-recommends \
             libunwind-dev \
+            libpipewire-0.3-dev libclang-dev nasm \
             libgstreamer1.0-dev \
             libgstreamer-plugins-base1.0-dev \
             libtesseract-dev \
@@ -155,6 +156,9 @@ jobs:
             libxcb-render0-dev \
             libxcb-shape0-dev \
             libxcb-xfixes0-dev
+          if [[ -f src/crates/services/remote-desktop-stream/Cargo.toml ]]; then
+            bash scripts/ci/prepare-remote-desktop-linux.sh
+          fi
 
       - name: Restore NSH web runtime cache
         id: nsh-web-runtime
@@ -195,14 +199,17 @@ jobs:
           set -euo pipefail
           cargo build --release \
             --target ${{ matrix.platform.target }} \
-            -p openbitfun-cli
+            -p openbitfun-cli ${{ hashFiles('src/crates/services/remote-desktop-stream/Cargo.toml') != '' && '-p openbitfun-rd-stream --features openbitfun-rd-stream/media' || '' }}
+          if [[ "$RUNNER_OS" = Linux && -f third_party/glass/gst/Cargo.toml ]]; then
+            node scripts/cli/stage-remote-desktop.mjs --build-linux-gst "${{ matrix.platform.target }}"
+          fi
 
       - name: Build CLI (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         env:
           RUSTFLAGS: -C target-feature=+crt-static
-        run: cargo build --release --target ${{ matrix.platform.target }} -p openbitfun-cli
+        run: cargo build --release --target ${{ matrix.platform.target }} -p openbitfun-cli ${{ hashFiles('src/crates/services/remote-desktop-stream/Cargo.toml') != '' && '-p openbitfun-rd-stream --features openbitfun-rd-stream/media' || '' }}
 
       - name: Test installer (Unix)
         if: runner.os != 'Windows'

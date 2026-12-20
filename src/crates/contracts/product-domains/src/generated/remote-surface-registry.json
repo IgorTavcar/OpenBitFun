@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "digest": "fnv1a64:a7ef8dc396b6e7c4",
+  "digest": "fnv1a64:3ea4fa92f8bcf362",
   "capabilities": {
     "ids": [
       "model_routing_v1",
@@ -6527,6 +6527,42 @@
       }
     },
     {
+      "id": "remote_desktop_local_prepare_paste",
+      "surface": "tauri_command",
+      "remoteWorkspace": "WorkspaceAgnostic",
+      "peer": {
+        "kind": "controller_local"
+      },
+      "cliPeer": {
+        "kind": "unsupported",
+        "reason": "the controller keeps this command; peer hosts refuse it before dispatch"
+      }
+    },
+    {
+      "id": "remote_desktop_local_setup",
+      "surface": "tauri_command",
+      "remoteWorkspace": "WorkspaceAgnostic",
+      "peer": {
+        "kind": "controller_local"
+      },
+      "cliPeer": {
+        "kind": "unsupported",
+        "reason": "the controller keeps this command; peer hosts refuse it before dispatch"
+      }
+    },
+    {
+      "id": "remote_desktop_local_transfer",
+      "surface": "tauri_command",
+      "remoteWorkspace": "WorkspaceAgnostic",
+      "peer": {
+        "kind": "controller_local"
+      },
+      "cliPeer": {
+        "kind": "unsupported",
+        "reason": "the controller keeps this command; peer hosts refuse it before dispatch"
+      }
+    },
+    {
       "id": "remote_desktop_local_viewer_close",
       "surface": "tauri_command",
       "remoteWorkspace": "WorkspaceAgnostic",
@@ -12728,6 +12764,24 @@
     },
     {
       "id": "remote_desktop_host_status",
+      "route": {
+        "kind": "entry_local"
+      }
+    },
+    {
+      "id": "remote_desktop_local_prepare_paste",
+      "route": {
+        "kind": "entry_local"
+      }
+    },
+    {
+      "id": "remote_desktop_local_setup",
+      "route": {
+        "kind": "entry_local"
+      }
+    },
+    {
+      "id": "remote_desktop_local_transfer",
       "route": {
         "kind": "entry_local"
       }

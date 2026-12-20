@@ -1,6 +1,6 @@
 // Headless harness verifying the local "Allow unlocking this device" row & password modal
 // directly beneath "Allow other devices to control this device" in AccountDevicesPage.
-import { mount, Scroll, View } from "nsh";
+import { mount, platform, Scroll, View } from "nsh";
 import type { BackendConnection } from "../../src/backendConnection";
 import { installBackendConnection } from "../../src/bridge";
 import { installControllerPort } from "../../src/controller/controllerPort";
@@ -8,8 +8,14 @@ import { AccountDevicesPage } from "../../src/scenes/AccountDevicesPage";
 import { compactLayout, layout, palette } from "../../src/theme";
 import { ToastHost } from "../../src/ui/overlays";
 
-let unlockEnabled = false;
-let hasPassword = false;
+// Windows models an enabled setting carried forward with a pre-upgrade
+// helper. Linux models a rejected credential awaiting local confirmation.
+let unlockEnabled = platform.os === "windows";
+let hasPassword = unlockEnabled || platform.os === "linux";
+let installed = false;
+let failRefresh = false;
+let captureAllowed = false;
+let inputAllowed = false;
 
 const fakeConn: BackendConnection = {
   kind: "native",
@@ -17,7 +23,7 @@ const fakeConn: BackendConnection = {
   error: () => "",
   lastSeq: () => 0,
   async ready() {
-    return { version: "2.0.0", platform: "macos", dataDir: "/tmp" };
+    return { version: "2.0.0", platform: platform.os, dataDir: "/tmp" };
   },
   async invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
     if (command === "remote_connect_status") {
@@ -38,15 +44,29 @@ const fakeConn: BackendConnection = {
     if (command === "remote_connect_get_form_state") {
       return {} as T;
     }
+    if (command === "remote_desktop_local_setup") {
+      const action = (args?.request as { action: string }).action;
+      if (platform.os === "linux") return "portal_consent" as T;
+      if (platform.os !== "macos") return "ready" as T;
+      if (action === "request_screen") captureAllowed = true;
+      if (action === "request_input") inputAllowed = true;
+      return (!captureAllowed ? "needs_screen" : !inputAllowed ? "needs_input" : "ready") as T;
+    }
     if (command === "remote_desktop_unlock_status") {
+      if (failRefresh) {
+        failRefresh = false;
+        throw new Error("temporarily unavailable");
+      }
       return {
         enabled: unlockEnabled,
         hasPassword,
         supported: true,
-        helperReady: false,
-        setupReason: "unlock_macos_screen_sharing_required",
+        helperReady: installed,
+        setupReason: installed ? null : platform.os === "windows"
+          ? "unlock_windows_setup_required"
+          : platform.os === "linux" ? "unlock_reconfirmation_required" : "unlock_macos_service_required",
         username: "alice",
-        platform: "macos",
+        platform: platform.os,
         screenLocked: false,
       } as T;
     }
@@ -56,7 +76,12 @@ const fakeConn: BackendConnection = {
         unlockEnabled = false;
         hasPassword = false;
       } else {
-        if (!req.password) throw new Error("unlock_password_required");
+        if (!req.password && !hasPassword) throw new Error("unlock_password_required");
+        // The macOS helper comes up before its Accessibility grant. A retry
+        // must only read status and never invoke an installer a second time.
+        if (platform.os === "macos" && installed && !req.password) throw new Error("unexpected reinstall");
+        failRefresh = platform.os === "macos";
+        installed = true;
         unlockEnabled = true;
         hasPassword = true;
       }
@@ -64,10 +89,10 @@ const fakeConn: BackendConnection = {
         enabled: unlockEnabled,
         hasPassword,
         supported: true,
-        helperReady: true,
-        setupReason: null,
+        helperReady: !failRefresh,
+        setupReason: failRefresh ? "unlock_macos_accessibility_required" : null,
         username: "alice",
-        platform: "macos",
+        platform: platform.os,
         screenLocked: false,
       } as T;
     }

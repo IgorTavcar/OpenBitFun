@@ -5,6 +5,19 @@
   "build": 1,
   "rust": "./native",
   "icon": "../../../assets/brand/exports/openbitfun-app-icon-1024.png",
+  "ios": {
+    "infoPlist": {
+      "NSLocalNetworkUsageDescription": "OpenBitFun uses the local network to connect directly to your devices for remote desktop, input and file transfers."
+    },
+    "infoPlistStrings": {
+      "zh-Hans": {
+        "NSLocalNetworkUsageDescription": "OpenBitFun 使用本地网络直连你的设备，传输远程画面、键鼠操作和文件。"
+      },
+      "zh-Hant": {
+        "NSLocalNetworkUsageDescription": "OpenBitFun 使用區域網路直接連線至你的裝置，傳輸遠端畫面、鍵盤與滑鼠操作及檔案。"
+      }
+    }
+  },
   "capabilities": {
     "clipboard": true,
     "notifications": true,
@@ -14,12 +27,14 @@
       "read": [
         "${dataDir}/markdown-exports",
         "${dataDir}/image-exports",
-        "${dataDir}/pdf-exports"
+        "${dataDir}/pdf-exports",
+        "${dataDir}/file-exports"
       ],
       "write": [
         "${dataDir}/markdown-exports",
         "${dataDir}/image-exports",
-        "${dataDir}/pdf-exports"
+        "${dataDir}/pdf-exports",
+        "${dataDir}/file-exports"
       ]
     },
     "statusBar": true,

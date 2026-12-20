@@ -597,6 +597,19 @@ async function main() {
       return `${info.platform}/${info.arch}`;
     });
 
+    await step('remote desktop helper, viewer and local controls are available without starting capture', async () => {
+      const caps = await session.call('remote_desktop_capabilities', { request: { includeDisplays: false } });
+      assert(caps?.engine === 'glass_link' && caps.supportsGlassLink === true, 'version-matched media helper and viewer bundle');
+      assert(caps.supportsHostViewer && caps.supportsFileTransfer && caps.supportsClipboard, 'controller capabilities');
+      assert(Array.isArray(caps.codecs) && caps.codecs.includes('h264'), 'portable decoder negotiation');
+      const before = await session.call('remote_desktop_host_status');
+      assert(before?.activeSessions?.length === 0 && caps.activeSessions === 0, 'probing does not start a session');
+      assert(before.remoteControlAllowed === caps.remoteControlAllowed, 'preflight respects device policy');
+      const closed = await session.call('remote_desktop_local_viewer_close', { request: { viewerId: 'missing-viewer' } });
+      assert(closed?.closed === false, 'closing an unknown viewer does not claim success');
+      return caps.engine + ' / ' + caps.codecs.join(', ');
+    });
+
     await step('call get_config (full config read)', async () => {
       const config = await session.call('get_config', { request: { path: null } });
       assert(config && typeof config === 'object' && !Array.isArray(config), `config is an object (got ${summarize(config)})`);

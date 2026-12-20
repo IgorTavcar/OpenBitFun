@@ -32,8 +32,8 @@ Follow sessions, approve permissions, and keep working from the OpenBitFun phone
   - Why & how: Switch this in the Devices & Connections overview. When off, this device appears offline and can still control other online devices.
 - **智能体可定位入口，需交互完成 / Agent opens; interaction required** · 同账号低延迟远程桌面
   - Low-latency Remote Desktop over OpenBitFun Link
-  - 说明：在桌面端或手机端（iOS / Android / HarmonyOS）左侧边栏设备菜单打开远程桌面，通过受管 Sunshine（被控端）+ Moonlight-Web（查看端）经 OpenBitFun Link 传输并自动零 PIN 配对；受「允许其他设备控制本机」与可选本机加密「允许解锁设备」开关约束。
-  - Why & how: Open Remote Desktop from desktop or mobile (iOS / Android / HarmonyOS) via a device's sidebar menu, powered by managed Sunshine (host) + Moonlight-Web (viewer) sidecars with zero-PIN auto-pairing over OpenBitFun Link, governed by Allow Control and optional local-only Allow Unlock.
+  - 说明：在桌面或手机端的设备菜单打开远程桌面，通过 OpenBitFun Link 连接同账号设备。支持仅查看、键鼠控制、剪贴板同步和文件传输，功能随两端能力提供。在被控端检查屏幕与输入权限，可随时关闭控制。自动解锁需在本机单独启用。
+  - Why & how: Open Remote Desktop from a device menu on desktop or mobile to reach another device on your account over OpenBitFun Link. View-only sessions, keyboard and mouse input, clipboard sync, and file transfers depend on the capabilities of both devices. Check screen and input access on the host. You can turn off access there at any time. Automatic unlocking requires a separate local opt-in.
 - **智能体可定位入口，需交互完成 / Agent opens; interaction required** · 经 OpenBitFun Link 在任何网络连接你的设备
   - Reach your devices on any network over OpenBitFun Link
   - 说明：同账号设备登录后自动加入账号设备网络：同一网络直连，跨网络打洞或经服务器中继，端到端加密；OpenBitFun 1.x 的中继与配对邀请在 2.0 中已下线。

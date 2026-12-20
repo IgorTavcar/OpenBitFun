@@ -1,20 +1,19 @@
 //! HTTP side of the listeners: the WebSocket upgrade at `/obp`, QR pairing,
 //! the owner launch link, and the NSH web bundle at `/`.
 //!
-//! Two listeners mount these routes: loopback (`ListenerKind::Loopback`, a
-//! browser on this computer with the owner token) and the account-mesh
-//! listener (`mesh.rs`, `ListenerKind::Mesh`). Phones and browsers that joined
+//! The web listener (`ListenerKind::Loopback`, optionally reachable on the LAN)
+//! authenticates owner sessions using a per-launch token. The account-mesh
+//! listener (`mesh.rs`, `ListenerKind::Mesh`) shares the routes. Phones and browsers that joined
 //! the account mesh pair there with a one-time QR code and get the
 //! `paired-client` scope; an upgrade that carries the account-device handshake
 //! (`Authorization: ObpMesh …`) goes to the device-to-device path instead.
-//! The LAN listener was retired: devices on the same network reach each other
-//! directly through the mesh.
 
+use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::{Query, State, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, Extension, Query, State, WebSocketUpgrade};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -301,6 +300,31 @@ fn is_allowed_lan_host_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
+fn is_loopback_authority(host: &str, port: u16) -> bool {
+    [
+        format!("127.0.0.1:{port}"),
+        format!("localhost:{port}"),
+        format!("[::1]:{port}"),
+    ]
+    .iter()
+    .any(|candidate| candidate.eq_ignore_ascii_case(host))
+}
+
+/// The LAN web UI shares the listener and the owner's authentication.
+/// Only the accepted TCP socket can establish locality. Proxy headers
+/// can disqualify a connection but can never establish local authority.
+fn direct_loopback(kind: &ListenerKind, peer: Option<SocketAddr>, headers: &HeaderMap) -> bool {
+    let ListenerKind::Loopback { port, .. } = *kind else {
+        return false;
+    };
+    peer.is_some_and(|addr| addr.ip().is_loopback())
+        && header_str(headers, header::HOST).is_some_and(|host| is_loopback_authority(host, port))
+        && !headers.keys().any(|key| {
+            matches!(key.as_str(), "forwarded" | "via" | "x-real-ip")
+                || key.as_str().starts_with("x-forwarded-")
+        })
+}
+
 impl ListenerState {
     /// Local listener answers only to loopback names (and private/LAN IP
     /// literals when `allow_lan` is enabled) to block DNS rebinding.
@@ -309,15 +333,7 @@ impl ListenerState {
             return Ok(());
         };
         let host = header_str(headers, header::HOST).unwrap_or_default();
-        let allowed = [
-            format!("127.0.0.1:{port}"),
-            format!("localhost:{port}"),
-            format!("[::1]:{port}"),
-        ];
-        if allowed
-            .iter()
-            .any(|candidate| candidate.eq_ignore_ascii_case(host))
-        {
+        if is_loopback_authority(host, port) {
             return Ok(());
         }
         if allow_lan {
@@ -440,6 +456,7 @@ fn is_account_device_upgrade(headers: &HeaderMap) -> bool {
 
 async fn upgrade(
     State(state): State<ListenerState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
@@ -469,6 +486,11 @@ async fn upgrade(
     };
     let server = Arc::clone(&state.server);
     let via_mesh = matches!(state.kind, ListenerKind::Mesh { .. });
+    let direct_loopback = direct_loopback(
+        &state.kind,
+        peer.map(|Extension(ConnectInfo(addr))| addr),
+        &headers,
+    );
     upgrade
         .max_message_size(MAX_MESSAGE_BYTES)
         .max_frame_size(MAX_MESSAGE_BYTES)
@@ -489,6 +511,7 @@ async fn upgrade(
             };
             let context = ConnectionContext {
                 backend: Arc::clone(&server.backend),
+                direct_loopback,
                 scope,
                 instance_id: server.instance_id.clone(),
                 registry_digest: server.registry_digest.clone(),
@@ -926,6 +949,29 @@ async fn serve_bundle_file(state: &ListenerState, headers: &HeaderMap, path: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_owner_requires_a_direct_socket_with_loopback_authority() {
+        let listener = ListenerKind::Loopback {
+            port: 47610,
+            allow_lan: true,
+        };
+        let local = Some("127.0.0.1:39173".parse().unwrap());
+        let lan = Some("192.168.1.23:39173".parse().unwrap());
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "localhost:47610".parse().unwrap());
+        assert!(direct_loopback(&listener, local, &headers));
+        assert!(!direct_loopback(&listener, None, &headers));
+        assert!(!direct_loopback(&listener, lan, &headers));
+        for key in ["forwarded", "x-forwarded-for", "x-real-ip", "via"] {
+            headers.insert(key, "127.0.0.1".parse().unwrap());
+            assert!(!direct_loopback(&listener, lan, &headers));
+            assert!(!direct_loopback(&listener, local, &headers));
+            headers.remove(key);
+        }
+        headers.insert(header::HOST, "192.168.1.23:47610".parse().unwrap());
+        assert!(!direct_loopback(&listener, local, &headers));
+    }
 
     #[test]
     fn injects_params_into_the_head() {

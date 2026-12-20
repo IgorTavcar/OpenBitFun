@@ -6,12 +6,18 @@ use std::task::{Context, Poll};
 
 use easytier_core::gateway::{DataPlaneTcpListener, DataPlaneTcpStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::watch;
+
+use crate::MeshStatus;
+mod relay_window;
+use relay_window::RelayWindow;
 
 /// A virtual TCP stream to or from another node of the network.
 pub struct LinkStream {
     inner: DataPlaneTcpStream,
     peer_addr: SocketAddr,
     peer_device: Option<String>,
+    window: Option<Box<RelayWindow>>,
 }
 
 impl std::fmt::Debug for LinkStream {
@@ -25,8 +31,13 @@ impl std::fmt::Debug for LinkStream {
 }
 
 impl LinkStream {
-    pub(crate) fn new(inner: DataPlaneTcpStream, peer_addr: SocketAddr) -> Self {
+    pub(crate) fn new(
+        inner: DataPlaneTcpStream,
+        peer_addr: SocketAddr,
+        routes: Option<watch::Receiver<MeshStatus>>,
+    ) -> Self {
         Self {
+            window: routes.map(|routes| Box::new(RelayWindow::new(routes, peer_addr.ip()))),
             inner,
             peer_addr,
             peer_device: None,
@@ -76,11 +87,20 @@ impl AsyncWrite for LinkStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+        let this = self.get_mut();
+        match this.window.as_deref_mut() {
+            Some(window) => window.poll_write(cx, &mut this.inner, buf),
+            None => Pin::new(&mut this.inner).poll_write(cx, buf),
+        }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        let this = self.get_mut();
+        std::task::ready!(Pin::new(&mut this.inner).poll_flush(cx))?;
+        if let Some(window) = this.window.as_deref_mut() {
+            window.flushed();
+        }
+        Poll::Ready(Ok(()))
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -91,11 +111,15 @@ impl AsyncWrite for LinkStream {
 /// Accepts virtual TCP streams on one port of this node's address.
 pub struct LinkListener {
     inner: DataPlaneTcpListener,
+    routes: Option<watch::Receiver<MeshStatus>>,
 }
 
 impl LinkListener {
-    pub(crate) fn new(inner: DataPlaneTcpListener) -> Self {
-        Self { inner }
+    pub(crate) fn new(
+        inner: DataPlaneTcpListener,
+        routes: Option<watch::Receiver<MeshStatus>>,
+    ) -> Self {
+        Self { inner, routes }
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -106,6 +130,6 @@ impl LinkListener {
     /// node stopped or its address changed); bind again.
     pub async fn accept(&mut self) -> std::io::Result<LinkStream> {
         let (stream, peer_addr) = self.inner.accept().await?;
-        Ok(LinkStream::new(stream, peer_addr))
+        Ok(LinkStream::new(stream, peer_addr, self.routes.clone()))
     }
 }

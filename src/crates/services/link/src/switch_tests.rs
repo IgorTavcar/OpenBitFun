@@ -17,13 +17,9 @@ use crate::node::{LinkNode, NodeOptions};
 use crate::status::MeshRoute;
 use crate::{MeshCredentials, MESH_OBP_PORT_FIRST, MESH_OBP_PORT_LAST};
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
+#[path = "../tests/support/mod.rs"]
+mod support;
+use support::free_port;
 
 fn random_hex(len: usize) -> String {
     use rand::Rng;

@@ -451,7 +451,7 @@ impl LinkNode {
             .data_plane_tcp_connect(addr, timeout)
             .await
             .map_err(|error| format!("mesh_unreachable: {addr}: {error}"))?;
-        Ok(LinkStream::new(stream, addr))
+        Ok(LinkStream::new(stream, addr, self.obp_routes(addr.port())))
     }
 
     /// Listens for virtual TCP streams on `port` of this node's address.
@@ -462,7 +462,13 @@ impl LinkNode {
             .data_plane_tcp_bind(port, timeout)
             .await
             .map_err(|error| format!("failed to listen on Link port {port}: {error}"))?;
-        Ok(LinkListener::new(listener))
+        Ok(LinkListener::new(listener, self.obp_routes(port)))
+    }
+
+    fn obp_routes(&self, port: u16) -> Option<watch::Receiver<MeshStatus>> {
+        (crate::MESH_OBP_PORT_FIRST..=crate::MESH_OBP_PORT_LAST)
+            .contains(&port)
+            .then(|| self.subscribe())
     }
 
     /// Binds a virtual UDP socket on `port` of this node's EasyTier virtual address.

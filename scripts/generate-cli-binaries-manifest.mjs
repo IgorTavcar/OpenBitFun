@@ -4,6 +4,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { releaseFiles, releasePlatforms } from './release-assets.mjs';
+import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { glass, glassNotices, linuxGst } from './remote-desktop-package.mjs';
 
 function option(name) {
   const index = process.argv.indexOf(name);
@@ -11,6 +15,43 @@ function option(name) {
     throw new Error(`Missing required option: ${name}`);
   }
   return process.argv[index + 1];
+}
+
+// The release job runs on Linux for every platform. Read the artifacts
+// themselves so Windows line endings and macOS signing stay byte-exact.
+function digest(file) {
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat?.isFile() || !stat.size) throw new Error(`Missing CLI release file: ${file}`);
+  return createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+}
+
+function describeRemoteDesktop(archive, linux) {
+  const staging = fs.mkdtempSync(path.join(tmpdir(), 'openbitfun-verify-'));
+  const windows = archive.endsWith('.zip');
+  const suffix = windows ? '.exe' : '';
+  try {
+    if (windows) {
+      execFileSync('unzip', ['-q', archive, '-d', staging], { windowsHide: true });
+    } else {
+      execFileSync('tar', ['-xzf', archive, '-C', staging], { windowsHide: true });
+    }
+    const root = path.join(staging, path.basename(archive, windows ? '.zip' : '.tar.gz'));
+    const viewer = fs.readdirSync(path.join(glass, 'web')).sort();
+    if (!viewer.includes('index.html')) throw new Error('Missing Remote Desktop viewer entry point');
+    const files = [
+      'openbitfun-rd-stream' + suffix,
+      ...(linux ? [linuxGst] : []),
+      ...glassNotices.map(file => 'third-party/glass/' + file),
+      ...viewer.map(file => 'viewer/' + file),
+    ];
+    const unit = path.join(root, 'resources/openbitfun-rd-stream');
+    return {
+      entrypointSha256: digest(path.join(root, 'openbitfun' + suffix)),
+      files: Object.fromEntries(files.map(file => [file, digest(path.join(unit, file))])),
+    };
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
+  }
 }
 
 export function writeCliManifest({ linux }) {
@@ -36,6 +77,11 @@ export function writeCliManifest({ linux }) {
       url: `${releaseBase}/${filename}`,
       sha256Url: `${releaseBase}/${checksum}`,
     };
+    // Keep the v1 shape readable by existing clients. Only releases which
+    // verify the actual packaged media bytes advertise this optional unit.
+    if (process.argv.includes('--require-remote-desktop')) {
+      entry.remoteDesktop = describeRemoteDesktop(absolutePath, linux);
+    }
     const checksumSignature = `${checksum}.sig`;
     if (process.argv.includes('--require-signatures')) {
       for (const sidecar of [checksumSignature, `${filename}.sig`]) {

@@ -14,7 +14,7 @@ import { removeAccountDevice, saveDeviceAlias } from "./accountDevicesStore";
 import { controllerPort } from "./controller/controllerPort";
 import type { DeviceTreeNode } from "./deviceTree";
 import { DeviceJobsSheet, deviceJobsAvailable, openDeviceJobs } from "./scenes/DeviceJobsPanel";
-import { openRemoteDesktop } from "./remoteDesktopStore";
+import { canOpenRemoteDesktop, openRemoteDesktop, remoteDesktopDeviceId } from "./remoteDesktopStore";
 import { openNewWorkspaceModal, openSshConnectionModal } from "./sshRemoteStore";
 import { activeWorkspaceId, navigateScene, selectDeviceContext } from "./state";
 import { openTerminal } from "./terminalStore";
@@ -121,6 +121,11 @@ async function checkDeviceUpdate(deviceId: string): Promise<void> {
 export function deviceMenuItems(node: DeviceTreeNode): DropdownMenuItem[] {
   const id = node.deviceId || "local";
   const unreachable = deviceException(node.state) !== null;
+  const controller = controllerPort();
+  const thisDesktop = !controller && node.isClient;
+  const desktopAvailable = canOpenRemoteDesktop();
+  const desktopId = remoteDesktopDeviceId(id);
+  const desktopDisabled = !desktopAvailable || !desktopId || unreachable || thisDesktop;
   const create = deviceCanCreateWorkspace(node);
   const items: DropdownMenuItem[] = [];
   if (deviceException(node.state) === "update_required") {
@@ -178,11 +183,23 @@ export function deviceMenuItems(node: DeviceTreeNode): DropdownMenuItem[] {
       label: tr("device.remoteDesktop"),
       icon: "monitor",
       accessibilityLabel: `device-remote-desktop-${id}`,
-      disabled: unreachable || (!controllerPort() && node.isClient),
-      hint: !controllerPort() && node.isClient ? tr("device.thisDevice") : undefined,
-      onSelect: () => void openRemoteDesktop(node.deviceId || "local", node.name),
+      disabled: desktopDisabled,
+      hint: !desktopAvailable ? tr("remoteDesktop.error.desktopControllerRequired")
+        : thisDesktop ? tr("device.thisDevice") : undefined,
+      onSelect: desktopDisabled ? undefined : () => openRemoteDesktop(desktopId, node.name),
     },
   );
+  if (desktopAvailable) {
+    items.push({
+      id: `device-view-desktop-${id}`,
+      label: tr("device.viewDesktop"),
+      icon: "eye",
+      accessibilityLabel: `device-view-desktop-${id}`,
+      disabled: desktopDisabled,
+      hint: thisDesktop ? tr("device.thisDevice") : undefined,
+      onSelect: desktopDisabled ? undefined : () => openRemoteDesktop(desktopId, node.name, { viewOnly: true }),
+    });
+  }
   if (!controllerPort() && !compactLayout()) {
     items.push(
       {

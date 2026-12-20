@@ -9,7 +9,7 @@
 import { cleanup, platform, signal, type JSX } from "nsh";
 import { displays, isAvailable, Window, type WindowOptions, type WindowRef } from "nsh/desktop";
 import { tr } from "./i18n";
-import { closeRemoteDesktop, installRemoteDesktopWindowHost } from "./remoteDesktopStore";
+import { closeRemoteDesktop, installRemoteDesktopWindowHost, releaseRemoteDesktopInput } from "./remoteDesktopStore";
 import { layout, space } from "./theme";
 import { RemoteDesktopSurface, type RemoteDesktopSurfaceWindowHandle } from "./ui/RemoteDesktopOverlay";
 
@@ -181,6 +181,7 @@ export function startRemoteDesktopWindow(options: { force?: boolean } = {}): () 
         },
         onFocusChange: focused => {
           remoteDesktopWindowFocused.set(focused);
+          if (!focused) releaseRemoteDesktopInput();
         },
       },
     );

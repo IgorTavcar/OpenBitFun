@@ -218,12 +218,16 @@ jobs:
             libxcb-shape0-dev \
             libxcb-xfixes0-dev \
             libunwind-dev \
+            libpipewire-0.3-dev libclang-dev nasm \
             libgstreamer1.0-dev \
             libgstreamer-plugins-base1.0-dev \
             libtesseract-dev \
             libleptonica-dev \
             pkg-config \
             python3
+          if [[ -f src/crates/services/remote-desktop-stream/Cargo.toml ]]; then
+            bash scripts/ci/prepare-remote-desktop-linux.sh
+          fi
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -322,8 +326,15 @@ jobs:
           RUSTFLAGS: -C link-arg=-fuse-ld=lld
           OPENBITFUN_RELEASE_PUBKEY: ${{ secrets.release_pubkey }}
         run: |
-          cargo build --locked --release --target ${{ matrix.platform.target }} -p openbitfun-cli --bins
+          cargo build --locked --release --target ${{ matrix.platform.target }} -p openbitfun-cli ${{ hashFiles('src/crates/services/remote-desktop-stream/Cargo.toml') != '' && '-p openbitfun-rd-stream --features openbitfun-rd-stream/media' || '' }} --bins
           bash scripts/ci/check-glibc-floor.sh 2.35 "target/${{ matrix.platform.target }}/release/openbitfun"
+          if [[ -f src/crates/services/remote-desktop-stream/Cargo.toml ]]; then
+            bash scripts/ci/check-glibc-floor.sh 2.35 "target/${{ matrix.platform.target }}/release/openbitfun-rd-stream"
+          fi
+          if [[ -f third_party/glass/gst/Cargo.toml ]]; then
+            node scripts/cli/stage-remote-desktop.mjs --build-linux-gst "${{ matrix.platform.target }}"
+            bash scripts/ci/check-glibc-floor.sh 2.35 "target/${{ matrix.platform.target }}/release/libglass_gst.so"
+          fi
 
       # Reuse the just-built release binary instead of letting install.sh invoke
       # a separate `cargo build -p openbitfun-cli` (different feature unification

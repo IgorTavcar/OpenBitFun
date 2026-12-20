@@ -69,7 +69,16 @@ The native module is a transport and identity adapter, not a product backend:
   unreachable device), the device list (directory rows joined with the Link
   route: `direct_lan`, `direct_ipv4`, `direct_ipv6`, `relayed_peer` with the
   relaying device's name, `relayed_server`), and device connections that redial
-  and resume the event stream after a drop.
+  and resume the event stream after a drop. At startup, `openingDevices`
+  returns the device list and the entry ranking from one Link snapshot.
+  If the route or OBP listener is still unreachable on the first fleet
+  connection, the phone repeats just the read-only lookup once after 300 ms,
+  with a one-second timeout. Older modules keep the separate list and ranking
+  calls.
+- `tcp_tunnel.rs` connects the phone's loopback WebView to the selected
+  desktop over OpenBitFun Link. An interactive session can also bind a
+  file transfer to the same device and session. `desktop_picker.rs` accepts
+  an app-owned copy from the iOS or Android system file picker.
 - `obp.rs`: OBP to a device over a Link stream, the client side of the account
   mesh handshake (`backend_protocol/ws/mesh_client.rs` in the desktop is the
   reference): TLS to the device's self-signed certificate, `Authorization:
@@ -83,6 +92,84 @@ A device connection is the same JSON wire as the desktop's in-process backend
 
 Port errors are `<code>: <sentence>` with the `ControllerErrorCode` codes; the
 UI maps codes to copy. Device commands keep the device backend's own errors.
+
+## Remote desktop on a phone
+
+Open a connected computer's device menu and choose **Remote desktop**.
+On devices with Glass support the picture appears after the first frame
+decodes. **Quality & display** lets you choose a monitor, resolution,
+frame rate and bitrate. **Fit window** follows the viewer size as you
+rotate the phone. **Controls & shortcuts** shows the current connection
+route and whether you can control the computer or only view it.
+
+In **Controls & shortcuts**, choose a touch mode.
+
+- **Tap & drag** sends a click where you tap. Drag with one finger or hold
+  still for a right click. Use two fingers to scroll, pinch to zoom and
+  drag with two fingers to pan the zoomed desktop.
+- **Trackpad** moves a local pointer. Tap to click, tap with two fingers
+  for a right click, or hold **L** with one thumb while moving the other
+  to drag. Swipe the middle button to scroll or tap it for a middle click.
+  The picture pans to keep the pointer clear of the keyboard and mouse
+  buttons. Choose **Reset zoom** to return to the full desktop.
+- **Windows multi-touch** passes up to ten contacts to a supported Windows
+  host. Use this for Windows touch gestures. Switch back to **Tap & drag**
+  to zoom or pan the viewer itself. If Windows stops accepting touch,
+  the phone switches back to **Tap & drag** and shows a message.
+- Tap **⌨** below the stream to open the system keyboard. On Android the
+  button sits on the right to leave room for the system clipboard preview.
+  In direct touch with no space below the picture, use the toolbar. If only
+  the extra keys appear, tap **⌨** on that row for the system keyboard.
+  Swipe the row or tap **›** to reach the Windows, navigation and function
+  keys. Tap **↤** at the end to return to the first keys. Active modifiers
+  stay visible as you scroll. Tap a highlighted modifier again to release
+  it. Closing the row releases all keys and discards unfinished input
+  method composition. Select a candidate before closing to send it.
+- Use **Send shortcut** for combinations the phone reserves. The copy and
+  paste buttons follow the host's shortcuts.
+
+Choose **View desktop only** in the device menu to watch without first
+requesting control. If the remote computer denies keyboard or mouse access,
+choose **View only** on the error screen. Older computers that cannot enforce
+view-only access require an update.
+
+**View only** in **Controls & shortcuts** reconnects without keyboard, mouse,
+unlock, clipboard sync or file transfer. The toolbar shows **View only**. You can still toggle the
+performance overlay and reconnect from **Controls & shortcuts**.
+To allow automatic unlocking on supported computers, enable
+**Allow unlocking this device** in the computer's settings. Locking the
+computer again ends the session, including clipboard and file access.
+Reconnect in control mode to request a new authorized unlock.
+
+If **Lock and disconnect** appears, finish pending transfers and confirm
+the remote computer's name before locking it. Close any other sessions
+on that computer first. If the lock cannot be confirmed, check the host.
+An ordinary disconnect leaves lock behavior to the computer.
+
+### Clipboard and files
+
+Turn on **Sync clipboard** for text and supported images. Allow clipboard
+access when prompted. The phone keeps its first readable item private when
+you connect or grant access. To paste that item, choose **Controls &
+shortcuts** → **Send and paste phone clipboard**. Later copies sync
+automatically. Paste waits for the computer to confirm the update. Changing
+focus during that wait cancels the pending paste. If a photo exceeds the
+clipboard limit, send it as a file instead.
+
+File actions appear in **Controls & shortcuts** when both ends support
+transfers and the session allows control.
+
+- To send a file or photo, choose **Send files…** or **Send photo…** and
+  select one item. A completed upload appears in the computer's Downloads.
+- To receive files, copy them in the computer's file manager, then select
+  **Receive copied files** on the phone. Folders and multiple files arrive
+  as a ZIP archive. Choose where to save or share the result in the system
+  share sheet. On iOS, choose **Save to Files** and a destination, then
+  tap **Save**. Keep the same remote session open while choosing a file.
+  If you switch devices or sessions, select the file again.
+- Use the progress strip to pause, resume or cancel an active transfer.
+  The size limit depends on the devices and picker. Follow the message in
+  the app if a selection is too large.
 
 ## Build and run
 
@@ -106,6 +193,19 @@ Output goes to `target/mobile-nsh/<target>/` (or `-o <dir>`). Android needs
 known to work) and `JAVA_HOME`; the APK holds arm64-v8a and armeabi-v7a
 unless `--abi` says otherwise. For development, run `node scripts/nsh-motion-runtime.mjs run
 src/apps/mobile-nsh/App.tsx --target ios` (or `--target android`).
+
+For Android releases, use `pnpm run mobile-nsh:package:android`. The Android
+WebView reaches Remote Desktop through the controller's local Link tunnel.
+The package script attaches `android/res/xml/openbitfun_loopback.xml` before
+NSH signs the APK or App Bundle. It permits HTTP and WebSocket connections
+to `127.0.0.1` only. The temporary build directory links to the installed
+SDK and is removed after packaging. NSH's development host already allows
+loopback. A direct `nsh package` with NSH 0.10.1 skips this step and can
+produce `ERR_CLEARTEXT_NOT_PERMITTED` on the first frame.
+
+Standard Cargo builds keep the caller's `CARGO_TARGET_DIR`. With the
+`huacnlee/cargo` fork that ignores this variable, the Android package
+command also omits it for NSH so both tools find the same native library.
 
 The app icon goes through `actool`, which needs a simulator runtime that
 matches the Xcode SDK (`xcodebuild -downloadPlatform iOS`); with an older

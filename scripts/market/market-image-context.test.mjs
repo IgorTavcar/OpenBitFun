@@ -75,6 +75,24 @@ test('vendored crate patches ship with the market build contexts', () => {
   }
 });
 
+test('market builds can resolve vendored workspace dependencies even for a single package', () => {
+  const manifest = read('Cargo.toml');
+  const roots = new Set();
+  let dependencies = false;
+  for (const line of manifest.split('\n')) {
+    if (line.startsWith('[')) dependencies = line.trim() === '[workspace.dependencies]';
+    if (!dependencies || line.trimStart().startsWith('#')) continue;
+    const match = /\bpath\s*=\s*"(third_party\/[^/"]+)/.exec(line);
+    if (match) roots.add(match[1]);
+  }
+  assert.ok(roots.size > 0, 'expected vendored workspace dependencies');
+  for (const image of marketImages) {
+    const sources = copiedPaths(read(image.dockerfile));
+    const missing = [...roots].filter((root) => !sources.includes(root + '/'));
+    assert.deepEqual(missing, [], `${image.name} Dockerfile is missing workspace path dependencies`);
+  }
+});
+
 test('every third_party COPY source is allowlisted in its build context', () => {
   for (const image of marketImages) {
     const ignore = read(image.ignoreFile);

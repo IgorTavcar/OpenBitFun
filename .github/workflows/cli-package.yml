@@ -295,7 +295,7 @@ jobs:
           set -euo pipefail
           cargo build --locked --release \
             --target ${{ matrix.platform.target }} \
-            -p openbitfun-cli
+            -p openbitfun-cli ${{ hashFiles('src/crates/services/remote-desktop-stream/Cargo.toml') != '' && '-p openbitfun-rd-stream --features openbitfun-rd-stream/media' || '' }}
 
       - name: Build CLI (Windows)
         if: runner.os == 'Windows'
@@ -303,7 +303,7 @@ jobs:
         env:
           RUSTFLAGS: -C target-feature=+crt-static
           OPENBITFUN_RELEASE_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
-        run: cargo build --locked --release --target ${{ matrix.platform.target }} -p openbitfun-cli
+        run: cargo build --locked --release --target ${{ matrix.platform.target }} -p openbitfun-cli ${{ hashFiles('src/crates/services/remote-desktop-stream/Cargo.toml') != '' && '-p openbitfun-rd-stream --features openbitfun-rd-stream/media' || '' }}
 
       # Reuse the just-built release binary instead of letting install.sh/ps1
       # invoke `cargo build` without OPENBITFUN_RELEASE_PUBKEY.

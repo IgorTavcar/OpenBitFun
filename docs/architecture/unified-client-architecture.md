@@ -74,7 +74,7 @@ URL gets the same UI that then connects to `/obp`.
 
 ### Scopes and controller-local commands
 
-Each connection is bound to a scope: `owner` (in-process, or loopback with a per-launch token and Origin check),
+Each connection has a scope. The `owner` uses the in-process bridge or the local web listener with a per-launch token and Origin check. Other scopes include
 `account-device` (same-account device key handshake), `cloud-agent` (the same handshake from the account's cloud
 node: the `account-device` allowlist plus the model relay, under the device's superagent switches),
 `paired-client` (revocable QR credential) or `observer` (read-only). The Product Operation Registry (`remote_surface/table.rs`) decides per command: `Proxied` runs for any
@@ -116,8 +116,9 @@ overrides the preferred loopback port (47610, ephemeral when taken).
   outer `code`, `message` and `data.command = "fleet_call"` and names the missing operation in
   `data.unknownCommand`. The shared UI matches that name to the current call before displaying
   an update hint for the target. It recognizes older hosts by their command-specific refusal text.
-- **Scopes.** `owner`: loopback, `Host` must be a loopback name (DNS rebinding), `Origin` must be the listener's
-  own, and the per-launch token (`<data>/obp/owner-token`, 0600, removed at shutdown) presented as
+- **Scopes.** An `owner` web session requires a loopback `Host` or, when LAN access is enabled, an allowed
+  local network address. Browsers must supply a matching `Origin`. The client presents its per-launch token
+  (`<data>/obp/owner-token`, 0600, removed at shutdown) as
   `Authorization: Bearer` or as the HttpOnly cookie the `/?token=` launch link sets. `paired-client`: mesh
   listener only; `/pair?code=` (browsers, cookie) or `POST /obp/pair` (native clients, bearer) redeems a one-time
   code (5 min) for a revocable credential stored as SHA-256 in `<data>/obp/paired-clients.json`; the QR carries
@@ -127,6 +128,12 @@ overrides the preferred loopback port (47610, ephemeral when taken).
 - **Allowlist.** Non-owner scopes run only registry rows with `PeerStance::Proxied`; owner-only events are the
   registry's `event_stance` prefixes (`account://`, `window://`, `tray://`, updater, `peer-host-invoke://`, ...).
   The `obp_*` Devices commands are `ControllerLocal`.
+- **Device settings.** The NSH desktop sends `remote_desktop_local_setup`,
+  `remote_desktop_unlock_status` and `remote_desktop_set_unlock`
+  directly to the native process. Local tools with the owner token may use a direct loopback socket.
+  A LAN owner session, a request carrying proxy headers, or a missing peer address cannot prompt for
+  OS permissions or configure auto-unlock. Peer capability probes are always passive.
+  The server checks the TCP peer independently of HTTP headers. The fleet refuses these commands before routing.
 - **Backpressure.** A client that sends `ack: true` gets a byte window (default 1 MiB, clamped 64 KiB–16 MiB),
   checked per event; a stalled client whose unread backlog passes 8 MiB is skipped to the newest event with
   `events-dropped {reason: "slow_client"}`. Batches read while behind merge consecutive `agentic://text-chunk`
@@ -212,6 +219,61 @@ binaries as a sidecar; wave 7 replaced them.
   without the channel hangs up on the hello and the page asks to update it; a device off Link answers
   `4404` from the gateway.
 
+### Remote desktop over Link
+
+The desktop and phone apps target a **device**, independently of the selected workspace, the fleet
+entry and the foreground session. Desktop and CLI hosts use the same
+[remote desktop service](../../src/crates/services/remote-desktop/AGENTS.md). The host needs the
+signed-in user's graphical desktop and a local grant to allow remote control. A headless process,
+SSH host, bot, browser gateway or detached job cannot substitute its own screen or receive automatic
+permission. The browser gateway carries OBP but has no native viewer tunnel.
+
+1. The controller calls `remote_desktop_open` on the target over authenticated OBP. It offers
+   `offerGlassLink`. The host checks the local grant, session, display, permissions and media resources.
+   The response selects `glass_link` with `supportsGlassLink` when both ends support it. Older 2.0 peers
+   can still negotiate the existing Sunshine / Moonlight-Web path for interactive use. A view-only
+   request requires the new transport. It cannot unlock, send input, synchronize the clipboard or
+   access transfers. Changing access creates a fresh session.
+2. The desktop or CLI host starts a session-scoped `openbitfun-rd-stream` helper as the interactive
+   user. The system unlock service is separate. Secrets for automatic unlock stay on the controlled
+   device. The helper receives its startup configuration through stdin and serves the
+   [adapted Glass viewer](../../third_party/glass/OPENBITFUN-PATCH.md) on loopback.
+3. A native controller opens a loopback tunnel to the selected Link service port. Link supplies
+   account membership, path selection, direct connection and relay. Local HTTP carries the viewer
+   assets and a WebSocket carries video, audio, presentation feedback and input. The session token
+   travels in the launch fragment and the first authenticated message. It must stay out of request
+   paths, navigation history, telemetry and logs. The viewer reports a connection after painting a
+   frame. A TCP connection alone says nothing about decoder readiness.
+4. The media process preserves desktop text by reducing the video frame rate before resizing on
+   sustained congestion. Fixed resolution presets retain detail for zooming. The window preset
+   follows the controller viewport. The source dimensions and user limits bound both modes.
+   A presented keyframe can restore detail after reconnect even when only small cursor updates
+   follow it. JPEG fallback limits full image sizes separately to keep input responsive.
+   The host display mode stays unchanged. Input coordinates
+   remain relative to the selected display. The controller drops old decoder output on display
+   changes. A stalled decoder can switch formats without another login.
+5. A missing round trip expires input before the host closes a stalled connection. The controller
+   releases its held keys, buttons and in-progress paste. A reconnect requires authentication and
+   a new picture. A fresh clipboard baseline excludes selections made before attachment. Separate,
+   bounded transfers use explicit selection, progress and receipts. Locking the desktop again,
+   switching user or revoking the grant ends the session and its access to local data.
+6. Session retirement closes incoming media and outgoing viewer bridges before account replacement.
+   A pending desktop transfer, paste or viewer open belongs to its original account. A response from
+   an earlier account cannot activate a new viewer. Explicit sign-out and rejected credentials end
+   access. Short-lived network failures can still reuse a valid Link identity.
+7. The host separately advertises lock-and-disconnect, clipboard, transfer and input capabilities.
+   Lock-and-disconnect requires an active interactive attachment and no competing session. The host
+   checks the attachment generation again at the OS call and verifies the lock. A dropped connection
+   never sends a lock request. An old reconnect or delayed dialog cannot lock a newer session.
+8. The current Glass handshake can advertise a keyboard layout and native Windows touch. Shortcut
+   hints identify a logical letter while ordinary key presses retain their physical position.
+   The host resolves a chord against its current layout and releases the same key even after a
+   layout change. Native touch uses bounded full-contact snapshots. Release, focus loss and
+   input expiry cancel held contacts. Peers lacking these capabilities keep the older input format.
+
+For operating instructions see the [desktop](../../src/apps/desktop/README.md#remote-desktop),
+[CLI](../../src/apps/cli/README.md) and [mobile](../../src/apps/mobile-nsh/README.md) guides.
+
 ### Fleet: every runtime of the account in one surface
 
 Every desktop and CLI host runs the same fleet layer (`openbitfun-obp` feature `fleet`, `src/crates/adapters/obp/src/fleet`;
@@ -253,7 +315,7 @@ any of them can be the entry, there is no home device, and the user never picks 
   reroute; a missing target resolves to the owner when the index knows exactly one, otherwise
   `fleet_target_required`), `ByTarget` (device-scoped commands; the UI passes its device context), `EntryLocal`
   (controller-local and host-control-plane rows, native desktop only). Other refusals: `fleet_device_offline`,
-  `fleet_device_outdated`, `fleet_nested_call` (a `fleet_*` verb wrapped in `fleet_call`).
+  `fleet_device_outdated`, `fleet_nested_call` (a fleet verb or device login setting wrapped in `fleet_call`).
 - **Entry verbs** (`PeerStance::FleetEntry`, answered by the entry for the `owner`, `account-device` and
   `cloud-agent` scopes, never forwarded, refused for paired clients): `fleet_call`, `fleet_navigator
   {sinceRevision?}` (devices, workspaces, sessions, totals and per-device action gates, all ordered and counted

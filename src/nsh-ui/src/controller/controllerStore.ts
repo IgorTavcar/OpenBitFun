@@ -214,11 +214,16 @@ async function openUiSourceDevice(): Promise<void> {
   if (!port) return;
   controllerOpening.set(null);
   controllerPhase.set("opening");
-  const devices = await run(() => port.listDevices());
-  if (!devices) {
+  const opening = await run(async () =>
+    port.openingDevices && !launchShowsDevices
+      ? port.openingDevices()
+      : { devices: await port.listDevices(), entryCandidates: null },
+  );
+  if (!opening) {
     controllerPhase.set(controllerAccount() ? "devices" : "email");
     return;
   }
+  const { devices } = opening;
   controllerDevices.set(devices);
   if (launchShowsDevices) {
     launchShowsDevices = false;
@@ -228,7 +233,7 @@ async function openUiSourceDevice(): Promise<void> {
     controllerPhase.set("devices");
     return;
   }
-  const ranked = await fleetEntryCandidates(port);
+  const ranked = opening.entryCandidates ?? await fleetEntryCandidates(port);
   const tried = new Set<string>();
   const first = launchDevice ? devices.find(device => device.deviceId === launchDevice && device.connectable) : undefined;
   launchDevice = null;

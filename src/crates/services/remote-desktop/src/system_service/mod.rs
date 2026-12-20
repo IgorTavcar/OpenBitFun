@@ -1,15 +1,10 @@
 //! Native system-level Remote Desktop service (`openbitfun-rd-service`).
 //!
-//! Replaces fragile user-mode unlock workarounds with a real OS-native privileged service:
-//! - Windows: `OpenBitFunRemoteDesktopService` (`NT AUTHORITY\SYSTEM`, Session 0 Windows Service)
-//!   installed once via native Win32 `ShellExecuteExW("runas")`. Handles `WinSta0\Winlogon`
-//!   lock-screen unlock (`SendSAS` + `CreateProcessAsUserW` + `SendInput`) and can launch
-//!   Sunshine in the active console session as `SYSTEM` so lock screen & UAC prompts are visible.
-//! - macOS: `/Library/LaunchDaemons/com.openbitfun.remote-desktop.plist` (`root`) paired with
-//!   `/Library/LaunchAgents/com.openbitfun.remote-desktop-agent.plist`
-//!   (`LimitLoadToSessionType = [LoginWindow, Aqua]`) for live WindowServer virtual-keycode
-//!   injection + automatic ARD fallback.
-//! - Linux: `/etc/systemd/system/openbitfun-rd.service` (`root`) for `loginctl unlock-session`.
+//! The privileged helper is limited to the local, verified, locked console.
+//! Capture and input remain in the requesting interactive user session.
+//! Older IPC shapes are tolerated, but a helper must explicitly advertise
+//! session-bound unlock before a saved credential is transmitted.
+//! Linux uses non-privileged logind D-Bus and Linux-PAM without this helper.
 
 use std::path::{Path, PathBuf};
 
@@ -67,7 +62,7 @@ pub const SERVICE_BINARY_BASENAME: &str = if cfg!(windows) {
 };
 
 /// Local-only JSON-line IPC request sent from OpenBitFun host to the privileged system service.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ServiceRequest {
     Ping,
@@ -89,6 +84,27 @@ pub enum ServiceRequest {
     },
 }
 
+// The client owns an additional copy until the IPC future is released.
+// Wipe it on completion, cancellation, and early returns before a write.
+impl zeroize::Zeroize for ServiceRequest {
+    fn zeroize(&mut self) {
+        match self {
+            Self::Unlock { password, .. } => password.zeroize(),
+            Self::SpawnSunshine { creds_pass, .. } => creds_pass.zeroize(),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn service_error(code: &str, error: String) -> String {
+    if error.starts_with("unlock_") {
+        error
+    } else {
+        format!("{code}: {error}")
+    }
+}
+
 /// Local-only JSON-line IPC response returned by the privileged system service.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -99,6 +115,37 @@ pub struct ServiceResponse {
     pub pid: Option<u32>,
     pub agent_connected: bool,
     pub accessibility_trusted: bool,
+    pub session_bound_unlock: bool,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+impl ServiceResponse {
+    pub(crate) fn supports_unlock(&self) -> bool {
+        self.ok
+            && self.as_system
+            && self.session_bound_unlock
+            && self.pid.is_some_and(|pid| pid > 0)
+    }
+}
+
+/// Bound request and reply memory before decoding local IPC. Missing newlines
+/// and partial frames (including EOF after a valid-looking prefix) are errors.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+async fn read_frame<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> Result<zeroize::Zeroizing<String>, String> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+    const MAX: usize = 8192;
+    let mut line = zeroize::Zeroizing::new(String::new());
+    let bytes = reader
+        .take((MAX + 1) as u64)
+        .read_line(&mut line)
+        .await
+        .map_err(|_| "service_ipc_read_failed")?;
+    if bytes == 0 || bytes > MAX || !line.ends_with('\n') {
+        return Err("invalid_service_frame".into());
+    }
+    Ok(line)
 }
 
 /// Returns `true` when the native privileged system service is installed and answering pings.
@@ -112,13 +159,18 @@ pub async fn ensure_service_installed(username: &str) -> Result<(), String> {
     platform::ensure_installed(username).await
 }
 
-/// Requests the native privileged system service to unlock the host lock screen.
-pub async fn unlock_via_service(username: &str, password: &str) -> Result<(), String> {
-    platform::unlock(username, password).await
+/// If the local opt-in or device control is revoked during the capability
+/// handshake, no credential may depart on the IPC connection.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub(crate) async fn unlock_via_service(
+    username: &str,
+    password: &str,
+    allowed: &(dyn Fn() -> bool + Sync),
+) -> Result<(), String> {
+    platform::unlock(username, password, allowed).await
 }
 
-/// Launches Sunshine through the privileged system service (Windows `SYSTEM` in console session)
-/// when installed, returning the spawned PID so Sunshine can capture lock screen & UAC desktops.
+/// Legacy surface. Starting a caller-supplied executable with elevated rights is refused.
 pub async fn spawn_sunshine_via_service(
     executable: &Path,
     work_dir: &Path,
@@ -139,82 +191,91 @@ pub fn run_service_cli(args: &[String]) -> Result<(), String> {
     platform::run_cli(args)
 }
 
-/// Locates the bundled or dev-built `openbitfun-rd-service` executable.
+/// A locally confirmed install may elevate this executable. Only use the
+/// helper shipped next to this application. An already installed daemon is
+/// never an upgrade source, nor is the repository currently open in the UI.
 pub fn find_service_binary() -> Option<PathBuf> {
-    if let Ok(override_path) = std::env::var("OPENBITFUN_RD_SERVICE_BIN") {
-        let trimmed = override_path.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            if p.is_file() {
-                return Some(p);
-            }
+    bundled_service_binary(&crate::binaries::package_entrypoint()?)
+}
+
+fn bundled_service_binary(executable: &Path) -> Option<PathBuf> {
+    let dir = executable.parent()?;
+    #[cfg(debug_assertions)]
+    let dir = if dir.ends_with("deps") || dir.ends_with("examples") {
+        dir.parent()?
+    } else {
+        dir
+    };
+    let helper = dir.join(SERVICE_BINARY_BASENAME);
+    // Unlike development media assets, this helper can request elevation.
+    crate::binaries::packaged_executable(&helper, false).then_some(helper)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_upgrade_requires_the_packaged_sibling() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("app");
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("OpenBitFun");
+        let helper = dir.join(SERVICE_BINARY_BASENAME);
+        let other = temp.path().join(SERVICE_BINARY_BASENAME);
+        std::fs::write(&other, b"older helper").unwrap();
+        assert!(bundled_service_binary(&exe).is_none());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&other, &helper).unwrap();
+            assert!(bundled_service_binary(&exe).is_none());
+            std::fs::remove_file(&helper).unwrap();
         }
+        std::fs::write(&helper, b"current helper").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(bundled_service_binary(&exe), Some(helper));
     }
 
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            // Packaged & dev layout: sibling next to `openbitfun-nsh` / `OpenBitFun` / `openbitfun`.
-            let sibling = dir.join(SERVICE_BINARY_BASENAME);
-            if sibling.is_file() {
-                return Some(sibling);
-            }
-            // Test binaries live in `target/<profile>/deps/`; check parent profile dir too.
-            if let Some(parent) = dir.parent() {
-                let parent_cand = parent.join(SERVICE_BINARY_BASENAME);
-                if parent_cand.is_file() {
-                    return Some(parent_cand);
-                }
-                let resources_cand = parent
-                    .join("Resources")
-                    .join("remote-desktop")
-                    .join(SERVICE_BINARY_BASENAME);
-                if resources_cand.is_file() {
-                    return Some(resources_cand);
-                }
-            }
-        }
+    #[test]
+    fn cancellation_is_not_an_install_prompt_and_an_ipc_copy_can_be_wiped() {
+        use zeroize::Zeroize;
+        assert_eq!(
+            service_error("unlock_windows_setup_required", "unlock_disabled".into()),
+            "unlock_disabled"
+        );
+        assert_eq!(
+            service_error("unlock_macos_service_required", "offline".into()),
+            "unlock_macos_service_required: offline"
+        );
+        let mut request = ServiceRequest::Unlock {
+            username: "fixture".into(),
+            password: "sample".into(),
+        };
+        request.zeroize();
+        assert!(matches!(request, ServiceRequest::Unlock {password,..} if password.is_empty()));
     }
 
-    // Check workspace target dirs during local development (`cargo run` / `pnpm run desktop:dev`).
-    if let Ok(cwd) = std::env::current_dir() {
-        for profile in ["desktop-dev", "debug", "release", "release-fast"] {
-            let cand = cwd
-                .join("target")
-                .join(profile)
-                .join(SERVICE_BINARY_BASENAME);
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
+    #[test]
+    fn older_helper_never_receives_stored_credentials() {
+        let mut old: ServiceResponse =
+            serde_json::from_str(r#"{"ok":true,"asSystem":true,"pid":78}"#).unwrap();
+        assert!(!old.supports_unlock());
+        old.session_bound_unlock = true;
+        assert!(old.supports_unlock());
+        old.as_system = false;
+        assert!(!old.supports_unlock());
     }
 
-    // Already installed system-wide path.
-    #[cfg(target_os = "windows")]
-    {
-        let base = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".to_string());
-        let installed = PathBuf::from(base)
-            .join("OpenBitFun")
-            .join("service")
-            .join(SERVICE_BINARY_BASENAME);
-        if installed.is_file() {
-            return Some(installed);
-        }
+    #[tokio::test]
+    async fn ipc_rejects_overlong_or_partial_frames() {
+        let mut input: &[u8] = b"test\npartial";
+        assert_eq!(read_frame(&mut input).await.unwrap().as_str(), "test\n");
+        assert!(read_frame(&mut input).await.is_err());
+        let oversized = "x".repeat(8192) + "\n";
+        assert!(read_frame(&mut oversized.as_bytes()).await.is_err());
     }
-    #[cfg(target_os = "macos")]
-    {
-        let installed =
-            PathBuf::from("/Library/Application Support/OpenBitFun").join(SERVICE_BINARY_BASENAME);
-        if installed.is_file() {
-            return Some(installed);
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let installed = PathBuf::from("/usr/local/lib/openbitfun").join(SERVICE_BINARY_BASENAME);
-        if installed.is_file() {
-            return Some(installed);
-        }
-    }
-
-    None
 }

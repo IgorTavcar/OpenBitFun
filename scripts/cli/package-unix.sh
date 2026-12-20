@@ -35,7 +35,8 @@ STAGE_NAME="$(node "$SCRIPT_DIR/../release-assets.mjs" "$VERSION" "$TARGET")"
 STAGE_DIR="${OUTPUT_DIR}/dist-cli/${STAGE_NAME}"
 mkdir -p "$STAGE_DIR"
 cp "$PRIMARY" "$STAGE_DIR/"
-cp "${REPO_ROOT}/LICENSE" "$STAGE_DIR/" 2>/dev/null || true
+node "$SCRIPT_DIR/stage-remote-desktop.mjs" "$RELEASE_DIR" "$STAGE_DIR/resources/openbitfun-rd-stream"
+cp "${REPO_ROOT}/LICENSE" "$STAGE_DIR/"
 cp "${REPO_ROOT}/src/apps/cli/README.md" "$STAGE_DIR/README.md"
 cp "${REPO_ROOT}/README.md" "$STAGE_DIR/PROJECT-README.md"
 cp "${REPO_ROOT}/THIRD_PARTY_NOTICES.md" "$STAGE_DIR/THIRD_PARTY_NOTICES.md"
@@ -75,11 +76,15 @@ tar -xzf "$ARCHIVE" -C "$EXTRACT_DIR"
 shopt -s nullglob
 PRIMARY_CANDIDATES=("$EXTRACT_DIR"/*/openbitfun)
 [ "${#PRIMARY_CANDIDATES[@]}" -eq 1 ]
+[ -s "$EXTRACT_DIR/$STAGE_NAME/LICENSE" ]
 [ -f "$EXTRACT_DIR/$STAGE_NAME/README.md" ]
 [ -f "$EXTRACT_DIR/$STAGE_NAME/PROJECT-README.md" ]
 [ -f "$EXTRACT_DIR/$STAGE_NAME/THIRD_PARTY_NOTICES.md" ]
 [ -f "$EXTRACT_DIR/$STAGE_NAME/third-party/models.dev/LICENSE.txt" ]
 [ -f "$EXTRACT_DIR/$STAGE_NAME/third-party/models.dev/provenance.json" ]
+[ -x "$EXTRACT_DIR/$STAGE_NAME/resources/openbitfun-rd-stream/openbitfun-rd-stream" ]
+[ -f "$EXTRACT_DIR/$STAGE_NAME/resources/openbitfun-rd-stream/viewer/index.html" ]
+node "$SCRIPT_DIR/stage-remote-desktop.mjs" --verify "$EXTRACT_DIR/$STAGE_NAME/resources/openbitfun-rd-stream" --probe
 assert_plugin_host_resources "$EXTRACT_DIR/$STAGE_NAME/$PLUGIN_HOST_RESOURCE_DIR"
 "${PRIMARY_CANDIDATES[0]}" --version
 "${PRIMARY_CANDIDATES[0]}" --help >/dev/null

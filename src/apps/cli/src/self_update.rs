@@ -15,6 +15,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tar::Archive;
 
+mod media;
+
 const GITHUB_LINUX_MANIFEST: &str =
     "https://github.com/openBitFun/OpenBitFun/releases/latest/download/linux-binaries-v1.json";
 const OPENBITFUN_LINUX_MANIFEST: &str = "https://openbitfun.com/release/linux-binaries-v1.json";
@@ -129,6 +131,8 @@ struct ReleaseAsset {
     /// Present once the release is signed; absent on older manifests.
     #[serde(default)]
     sig_url: Option<String>,
+    #[serde(default)]
+    remote_desktop: Option<media::Release>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,7 +236,12 @@ pub(crate) async fn maybe_run_automatic() {
     }
     let newest = newest_version(&manifests);
     if !is_newer_version(&newest, env!("CARGO_PKG_VERSION")) {
-        return;
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        if !media::needs_repair(media::release(&manifests, platform, &newest), &newest, &exe) {
+            return;
+        }
     }
 
     match spawn_detached_install() {
@@ -545,8 +554,14 @@ async fn update_from_configured_sources(
     }
 
     let newest = newest_version(&manifests);
-    if peer.is_none() && !is_newer_version(&newest, env!("CARGO_PKG_VERSION")) {
+    let media = media::release(&manifests, platform, &newest);
+    let repair = peer.is_none() && !is_newer_version(&newest, env!("CARGO_PKG_VERSION"));
+    if repair && !media::needs_repair(media, &newest, &current_exe) {
         return Ok(UpdateOutcome::Current);
+    }
+    if check_only && repair {
+        println!("Remote Desktop files for OpenBitFun CLI {newest} are missing or do not match this release.");
+        return Ok(UpdateOutcome::Available);
     }
     if check_only {
         let from = manifests
@@ -700,8 +715,12 @@ async fn update_from_configured_sources(
             verify_signature(&buffer, &signature, pubkey)?;
         }
 
-        install_archive(&buffer, &current_exe)?;
+        install_archive(&buffer, &current_exe, media, repair)?;
         staging.discard();
+        if repair {
+            println!("Restored Remote Desktop files for OpenBitFun CLI {newest}.");
+            return Ok(UpdateOutcome::Updated);
+        }
         if let Some((digest, expected)) = peer {
             digest
                 .peer_update_phase(
@@ -1257,28 +1276,34 @@ fn extract_zip_archive(archive: &[u8], destination: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
-fn install_archive(archive: &[u8], current_exe: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
+#[cfg(any(unix, windows))]
+fn install_archive(
+    archive: &[u8],
+    current_exe: &Path,
+    media: Option<&media::Release>,
+    repair: bool,
+) -> Result<()> {
+    let name = format!("openbitfun{}", std::env::consts::EXE_SUFFIX);
+    let installed = current_exe
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    anyhow::ensure!(
+        installed == name || cfg!(windows) && installed.eq_ignore_ascii_case(&name),
+        "self-update requires the official executable name {name}"
+    );
     let install_dir = current_exe
         .parent()
-        .ok_or_else(|| anyhow!("current executable has no parent directory"))?;
-    if current_exe.file_name().and_then(|name| name.to_str()) != Some("openbitfun") {
-        return Err(anyhow!(
-            "self-update requires the official executable name `openbitfun`"
-        ));
-    }
-    let plugin_host_target = install_dir.join("resources").join("ext-host");
-
+        .context("current executable has no parent directory")?;
     let extract_dir = tempfile::tempdir().context("create CLI update extraction directory")?;
+    #[cfg(unix)]
     extract_tar_gz_archive(archive, extract_dir.path())?;
-    let package_dir = find_package_dir(extract_dir.path(), "openbitfun")?;
-    let new_primary = package_dir.join("openbitfun");
-    let new_plugin_host = package_dir.join("resources").join("ext-host");
-    validate_entrypoint(&new_primary)?;
+    #[cfg(windows)]
+    extract_zip_archive(archive, extract_dir.path())?;
+    let package = find_package_dir(extract_dir.path(), &name)?;
+    let new_primary = package.join(&name);
+    let new_plugin_host = package.join("resources").join("ext-host");
     validate_plugin_host_resources(&new_plugin_host)?;
-
     let update_prefix = format!(
         "{}-update.",
         openbitfun_core_types::product_identity::hidden_data_directory()
@@ -1292,14 +1317,49 @@ fn install_archive(archive: &[u8], current_exe: &Path) -> Result<()> {
                 install_dir.display()
             )
         })?;
-    let staged_primary = stage.path().join("openbitfun");
+    // Validate every component before replacing anything. For a same-version
+    // repair, bind both executables to the same bytes in the signed archive.
+    media::stage(&package, stage.path(), media, repair.then_some(current_exe))
+        .context("Remote Desktop package is incomplete or incompatible. Reinstall the complete signed CLI archive")?;
+    if stage.path().join("stream").is_dir() {
+        media::check_destination(install_dir)?;
+    }
+    if repair {
+        let result = media::publish(install_dir, stage.path());
+        // Drop failed staging copies, except when publishing and restoring both
+        // failed. The error identifies the retained recovery directory.
+        if result.is_err()
+            && stage
+                .path()
+                .join("previous-stream")
+                .try_exists()
+                .unwrap_or(true)
+        {
+            let _ = stage.keep();
+        }
+        return result;
+    }
+
+    validate_entrypoint(&new_primary)?;
+    let staged_primary = stage.path().join(&name);
     let staged_plugin_host = stage.path().join("ext-host");
-    fs::copy(&new_primary, &staged_primary).context("stage openbitfun")?;
+    fs::copy(&new_primary, &staged_primary).context("stage CLI executable")?;
     copy_plugin_host_resources(&new_plugin_host, &staged_plugin_host)?;
-    fs::set_permissions(&staged_primary, fs::Permissions::from_mode(0o755))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&staged_primary, fs::Permissions::from_mode(0o755))?;
+    }
     validate_entrypoint(&staged_primary)?;
     validate_plugin_host_resources(&staged_plugin_host)?;
+    install_full(current_exe, install_dir, stage)
+}
 
+#[cfg(unix)]
+fn install_full(current_exe: &Path, install_dir: &Path, stage: tempfile::TempDir) -> Result<()> {
+    let staged_primary = stage.path().join("openbitfun");
+    let staged_plugin_host = stage.path().join("ext-host");
+    let plugin_host_target = install_dir.join("resources").join("ext-host");
     let primary_backup = stage.path().join("previous-openbitfun");
     let plugin_host_backup = stage.path().join("previous-ext-host");
     let plugin_host_existed = plugin_host_target.is_dir();
@@ -1395,7 +1455,8 @@ fn install_archive(archive: &[u8], current_exe: &Path) -> Result<()> {
         ));
     }
     let validation = validate_entrypoint(current_exe)
-        .and_then(|_| validate_plugin_host_resources(&plugin_host_target));
+        .and_then(|_| validate_plugin_host_resources(&plugin_host_target))
+        .and_then(|_| media::publish(install_dir, &retained_stage));
     if let Err(error) = validation {
         if let Err(remove_error) = fs::remove_file(current_exe) {
             rollback_failures.push(format!("remove {}: {remove_error}", current_exe.display()));
@@ -1433,48 +1494,10 @@ fn install_archive(archive: &[u8], current_exe: &Path) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn install_archive(archive: &[u8], current_exe: &Path) -> Result<()> {
-    let install_dir = current_exe
-        .parent()
-        .ok_or_else(|| anyhow!("current executable has no parent directory"))?;
-    let exe_name = current_exe
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("");
-    if !exe_name.eq_ignore_ascii_case("openbitfun.exe") {
-        return Err(anyhow!(
-            "self-update requires the official executable name `openbitfun.exe`"
-        ));
-    }
-    let plugin_host_target = install_dir.join("resources").join("ext-host");
-
-    let extract_dir = tempfile::tempdir().context("create CLI update extraction directory")?;
-    extract_zip_archive(archive, extract_dir.path())?;
-    let package_dir = find_package_dir(extract_dir.path(), "openbitfun.exe")?;
-    let new_primary = package_dir.join("openbitfun.exe");
-    let new_plugin_host = package_dir.join("resources").join("ext-host");
-    validate_entrypoint(&new_primary)?;
-    validate_plugin_host_resources(&new_plugin_host)?;
-
-    let update_prefix = format!(
-        "{}-update.",
-        openbitfun_core_types::product_identity::hidden_data_directory()
-    );
-    let stage = tempfile::Builder::new()
-        .prefix(&update_prefix)
-        .tempdir_in(install_dir)
-        .with_context(|| {
-            format!(
-                "create update staging directory in {}",
-                install_dir.display()
-            )
-        })?;
+fn install_full(current_exe: &Path, install_dir: &Path, stage: tempfile::TempDir) -> Result<()> {
     let staged_primary = stage.path().join("openbitfun.exe");
     let staged_plugin_host = stage.path().join("ext-host");
-    fs::copy(&new_primary, &staged_primary).context("stage openbitfun.exe")?;
-    copy_plugin_host_resources(&new_plugin_host, &staged_plugin_host)?;
-    validate_entrypoint(&staged_primary)?;
-    validate_plugin_host_resources(&staged_plugin_host)?;
+    let plugin_host_target = install_dir.join("resources").join("ext-host");
 
     // Windows locks a running executable against deletion, but allows renaming
     // it within the same directory. Rename the running image to a hidden
@@ -1568,7 +1591,8 @@ fn install_archive(archive: &[u8], current_exe: &Path) -> Result<()> {
         ));
     }
     let validation = validate_entrypoint(current_exe)
-        .and_then(|_| validate_plugin_host_resources(&plugin_host_target));
+        .and_then(|_| validate_plugin_host_resources(&plugin_host_target))
+        .and_then(|_| media::publish(install_dir, &retained_stage));
     if let Err(error) = validation {
         let _ = fs::remove_file(current_exe);
         let _ = fs::remove_dir_all(&plugin_host_target);
@@ -1594,7 +1618,12 @@ fn install_archive(archive: &[u8], current_exe: &Path) -> Result<()> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn install_archive(_archive: &[u8], _current_exe: &Path) -> Result<()> {
+fn install_archive(
+    _archive: &[u8],
+    _current_exe: &Path,
+    _media: Option<&media::Release>,
+    _repair: bool,
+) -> Result<()> {
     Err(anyhow!("CLI self-update is not supported on this platform"))
 }
 
@@ -1820,6 +1849,40 @@ mod tests {
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn stream_update_handles_old_partial_and_complete_archives() {
+        let tmp = tempfile::tempdir().unwrap();
+        let install = tmp.path().join("installed");
+        let package = tmp.path().join("package");
+        let unit = "resources/openbitfun-rd-stream";
+        let old = install.join(unit).join("viewer/index.html");
+        fs::create_dir_all(old.parent().unwrap()).unwrap();
+        fs::write(&old, "old").unwrap();
+        let update = |stage: &str| {
+            let stage = tmp.path().join(stage);
+            media::stage(&package, &stage, None, None)?;
+            media::publish(&install, &stage)
+        };
+        update("legacy").unwrap();
+        assert_eq!(fs::read(&old).unwrap(), b"old");
+        fs::create_dir_all(package.join(unit)).unwrap();
+        assert!(update("partial").is_err());
+        assert_eq!(fs::read(&old).unwrap(), b"old");
+        for entry in openbitfun_remote_desktop::binaries::stream_package_files() {
+            let path = package.join(unit).join(entry);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "new").unwrap();
+        }
+        fs::write(package.join(unit).join("extra"), "unrelated").unwrap();
+        update("full").unwrap();
+        assert_eq!(fs::read(&old).unwrap(), b"new");
+        assert!(!install.join(unit).join("extra").exists());
+        assert_eq!(
+            fs::read(tmp.path().join("full/previous-stream/viewer/index.html")).unwrap(),
+            b"old"
+        );
+    }
 
     #[test]
     fn installer_helper_fixture() {
@@ -2140,6 +2203,7 @@ mod tests {
             CliPlatform {
                 target: "aarch64-apple-darwin".to_string(),
                 cli: ReleaseAsset {
+                    remote_desktop: None,
                     filename: "openbitfun-cli-2.0.1-aarch64-apple-darwin.tar.gz".to_string(),
                     url: "https://example.test/mac.tar.gz".to_string(),
                     sha256_url: "https://example.test/mac.tar.gz.sha256".to_string(),
@@ -2152,6 +2216,7 @@ mod tests {
             CliPlatform {
                 target: "x86_64-pc-windows-msvc".to_string(),
                 cli: ReleaseAsset {
+                    remote_desktop: None,
                     filename: "openbitfun-cli-2.0.1-x86_64-pc-windows-msvc.zip".to_string(),
                     url: "https://example.test/win.zip".to_string(),
                     sha256_url: "https://example.test/win.zip.sha256".to_string(),

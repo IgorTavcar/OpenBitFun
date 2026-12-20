@@ -484,12 +484,28 @@ export function backendCargoArgs({ profile, target }) {
     "openbitfun-remote-desktop",
     "--bin",
     "openbitfun-rd-service",
+    "-p",
+    "openbitfun-rd-stream",
+    "--bin",
+    "openbitfun-rd-stream",
+    "--features",
+    "openbitfun-rd-stream/media",
     ...profileArgs,
     ...targetArgs,
   ];
 }
 
+// With an explicit --target Cargo keeps these flags off host proc macros.
+// Respect developer/toolchain overrides. Release CI keys its caches on the same flags.
+export function desktopCargoEnv({ profile, target }, env = process.env) {
+  if (profile !== "release" || !target?.endsWith("-windows-msvc")) return env;
+  const flags = "CARGO_TARGET_" + target.toUpperCase().replaceAll("-", "_") + "_RUSTFLAGS";
+  if (env.CARGO_ENCODED_RUSTFLAGS || env.RUSTFLAGS || env[flags]) return env;
+  return { ...env, RUSTFLAGS: "-C target-feature=+crt-static" };
+}
+
 export function buildDesktopCargo({ runner = false, profile, target, devServer = false, env = process.env }) {
+  env = desktopCargoEnv({ profile, target }, env);
   const profileDir = profile === "dev" ? "debug" : profile;
   const outEnv = runner ? { ...env, CARGO_TARGET_DIR: runnerTargetDir(env) } : env;
   const args = runner ? runnerCargoArgs({ profile, target, devServer, env }) : backendCargoArgs({ profile, target });
@@ -687,6 +703,10 @@ export function backendResources({ webSite, dshProfile = null, remoteDesktop = n
     [join(root, "src/crates/services/services-integrations/assets/models-dev.provenance.json"), "third-party/models.dev/provenance.json"],
     ...(dshProfile ? [dshProfile] : []),
     ...(remoteDesktop ? [remoteDesktop] : []),
+    // The Link viewer always ships, including builds without the legacy sidecars.
+    [join(root, "third_party/glass/web"), "remote-desktop/viewer"],
+    [join(root, "third_party/glass/LICENSE"), "third-party/glass/LICENSE"],
+    [join(root, "third_party/glass/NOTICES.txt"), "third-party/glass/NOTICES.txt"],
   ];
 }
 

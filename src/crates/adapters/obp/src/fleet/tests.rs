@@ -1069,6 +1069,42 @@ async fn router_serves_navigator_prompts_and_digest() {
 }
 
 #[tokio::test]
+async fn router_never_sends_local_unlock_settings_to_a_peer() {
+    use crate::server::Scope;
+
+    let fleet = fleet();
+    with_peer(&fleet, "dev-b", "B", &[]).await;
+    fleet.sync.refresh_local().await.unwrap();
+    fleet.transport.calls.lock().unwrap().clear();
+    for scope in [
+        Scope::Owner,
+        Scope::AccountDevice {
+            device_id: "dev-c".into(),
+        },
+    ] {
+        for command in [
+            "remote_desktop_set_unlock",
+            "remote_desktop_unlock_status",
+            "remote_desktop_local_setup",
+        ] {
+            let request = FleetCallRequest {
+                target: Some("dev-b".into()),
+                command: command.into(),
+                args: json!({ "request": { "password": "test-only" } }),
+            };
+            let err = fleet
+                .router
+                .fleet_call_for_scope(&scope, request)
+                .await
+                .unwrap_err();
+            assert!(err.message.starts_with(FLEET_NESTED_CALL));
+            assert!(!err.message.contains("test-only"));
+        }
+    }
+    assert!(fleet.transport.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn router_refuses_fleet_call_for_cloud_agent_and_paired_client() {
     let fleet = fleet();
     with_peer(&fleet, "dev-b", "B", &[("ws-1", "s1")]).await;

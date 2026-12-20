@@ -5,6 +5,8 @@ import { join } from 'node:path';
 import test from 'node:test';
 
 import {
+  backendCargoArgs,
+  desktopCargoEnv,
   backendEnv,
   backendResources,
   buildNativeUiAsync,
@@ -29,6 +31,7 @@ import {
   stampDevAppIdentity,
   writeWebBundleManifest,
 } from './desktop-nsh-package-common.mjs';
+import { verifyMediaPackage } from './remote-desktop-package.mjs';
 import { desktopDevServerArgs } from './desktop-nsh-dev.mjs';
 import { desktopPackageFiles, releaseFiles, releasePlatforms } from './release-assets.mjs';
 import { bundleIdOf, readUiBundleManifest } from './write-ui-bundle-manifest.mjs';
@@ -120,6 +123,21 @@ test('rebuilding preserves the old Windows installer and ZIPs without mixing ver
   for (const file of previous) assert.equal(readFileSync(join(dir, backups[0], file), 'utf8'), file);
 });
 
+test('the desktop backend and its media helpers come from the selected Cargo tree', () => {
+  const options = { profileDir: 'release', target: 'aarch64-apple-darwin' };
+  const base = { CARGO_TARGET_DIR: join(tmpdir(), 'openbitfun-isolated') };
+  const { productEnv } = resolvePackageProduct({});
+  const acme = resolvePackageProduct({ productConfig: ACME });
+  assert.equal(
+    cargoOutDir(options, backendEnv(productEnv, base)),
+    join(base.CARGO_TARGET_DIR, options.target, options.profileDir),
+  );
+  assert.equal(
+    cargoOutDir(options, backendEnv(acme.productEnv, base)),
+    join(acme.productEnv.CARGO_TARGET_DIR, options.target, options.profileDir),
+  );
+});
+
 test('only a custom product changes the backend build', () => {
   const openbitfun = resolvePackageProduct({});
   assert.deepEqual(openbitfun.productEnv, {});
@@ -156,6 +174,54 @@ test('the DeepSeek Harness profile is copied when built and reported when not', 
   assert.ok(destinations.includes('resources/dsh-profile'));
   assert.ok(destinations.includes('resources/worker_host.js'));
   assert.ok(destinations.includes('resources/agent-companion-pets'));
+});
+
+test('the Link media process and its complete viewer ship independently of the legacy sidecars', (t) => {
+  const args = backendCargoArgs({ profile: 'release' });
+  assert.ok(args.includes('openbitfun-rd-stream/media'));
+  assert.ok(args.some((arg, i) => arg === '--bin' && args[i + 1] === 'openbitfun-rd-stream'));
+  const out = mkdtempSync(join(tmpdir(), 'openbitfun-rd-viewer-'));
+  t.after(() => rmSync(out, { recursive: true, force: true }));
+  const resources = backendResources({ webSite: null })
+    .filter(([, dest]) => dest === 'remote-desktop/viewer' || dest.startsWith('third-party/glass/'));
+  copyResources(resources, out);
+  for (const file of ['LICENSE', 'NOTICES.txt']) {
+    assert.ok(existsSync(join(out, 'third-party/glass', file)));
+  }
+  const ipc = readFileSync(join(root, 'src/crates/services/remote-desktop-stream/src/lib.rs'), 'utf8');
+  const manifest = ipc.match(/const VIEWER_FILES:[^=]*= &\[([^\]]+)\]/)[1];
+  const files = [...manifest.matchAll(/"([^"]+)"/g)].map(([, name]) => name).sort();
+  assert.deepEqual(readdirSync(join(out, 'remote-desktop/viewer')).sort(), files);
+});
+
+test('all native layouts reject a missing service, stale viewer or missing media notice', t => {
+  const out = mkdtempSync(join(tmpdir(), 'openbitfun-media-package-'));
+  t.after(() => rmSync(out, { recursive: true, force: true }));
+  const files = backendResources({ webSite: null })
+    .filter(([, dest]) => dest === 'remote-desktop/viewer' || dest.startsWith('third-party/glass/'));
+  for (const platform of ['linux', 'windows', 'macos']) {
+    const folder = join(out, platform);
+    const bin = platform === 'macos' ? join(folder, 'MacOS') : folder;
+    const resources = platform === 'macos' ? join(folder, 'Resources') : folder;
+    const windows = platform === 'windows';
+    const suffix = windows ? '.exe' : '';
+    const verify = () => verifyMediaPackage(bin, { resources, windows, linux: platform === 'linux' });
+    mkdirSync(bin, { recursive: true });
+    copyResources(files, resources);
+    writeFileSync(join(bin, 'openbitfun-rd-stream' + suffix), 'media', { mode: 0o755 });
+    if (platform === 'linux') {
+      assert.throws(verify, /libglass_gst\.so/);
+      writeFileSync(join(bin, 'libglass_gst.so'), 'encoder bridge');
+    }
+    assert.throws(verify, /openbitfun-rd-service/);
+    writeFileSync(join(bin, 'openbitfun-rd-service' + suffix), 'service', { mode: 0o755 });
+    verify();
+    writeFileSync(join(resources, 'remote-desktop/viewer/keymap.js'), 'stale');
+    assert.throws(verify, /keymap.js/);
+    copyResources(files, resources);
+    rmSync(join(resources, 'third-party/glass/NOTICES.txt'));
+    assert.throws(verify, /NOTICES.txt/);
+  }
 });
 
 test('package resource paths are the ones the backend resolvers look for', () => {
@@ -404,4 +470,18 @@ test('remoteDesktopResource validates sidecars, enforces strict mode, and copyRe
   const bundledIdx = binariesRs.indexOf('parent.join("Resources").join("remote-desktop")');
   const homeIdx = binariesRs.indexOf('home.join(".openbitfun").join("remote-desktop")');
   assert.ok(bundledIdx > 0 && homeIdx > bundledIdx);
+});
+
+test('Windows MSVC desktop releases use a static runtime without changing host or custom builds', () => {
+  const options = { target: 'x86_64-pc-windows-msvc', profile: 'release' };
+  const base = { CARGO_TARGET_DIR: 'custom' };
+  assert.deepEqual(desktopCargoEnv(options, base), { ...base, RUSTFLAGS: '-C target-feature=+crt-static' });
+  for (const key of ['RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS']) {
+    const env = { [key]: '-Ctarget-feature=-crt-static' };
+    assert.equal(desktopCargoEnv(options, env), env);
+  }
+  for (const override of [{ target: undefined }, { target: 'x86_64-unknown-linux-gnu' },
+    { target: 'x86_64-pc-windows-gnu' }, { profile: 'dev' }]) {
+    assert.equal(desktopCargoEnv({ ...options, ...override }, base), base);
+  }
 });

@@ -7,7 +7,7 @@
 // (`quit_app`, `minimize_to_tray`, `miniapp_presentation`) to the remote entry.
 
 import { lstat, mkdir, readdir, rmdir, unlink, writeFile } from "fs/promises";
-import { lifecycle, Notifications, platform } from "nsh";
+import { lifecycle, Notifications, Picker, platform } from "nsh";
 import type { WindowShell } from "../../../nsh-ui/src/windowShell";
 import { MAX_REVIEW_PDF } from "../../../nsh-ui/src/pdfReviewData";
 
@@ -44,6 +44,7 @@ async function discardExpiredExports(): Promise<void> {
 }
 
 async function discardExpiredBinaryShares(root: string): Promise<void> {
+  if (!(await lstat(root).catch(() => null))?.isDirectory()) return;
   const expiresBefore = Date.now() - exportLifetimeMs;
   for (const id of await readdir(root).catch(() => [])) {
     if (!/^[a-f0-9-]{36}$/.test(id)) continue;
@@ -58,6 +59,85 @@ async function discardExpiredBinaryShares(root: string): Promise<void> {
     }
     await rmdir(directory).catch(() => undefined);
   }
+}
+
+// The Rust controller and the system share sheet use the same private copy.
+// The picker Blob stays native except for one bounded Uint8Array at a time.
+function desktopSelectionPath(selection: string, name: string): string {
+  if (!/^[a-f0-9-]{36}$/.test(selection) || !validExportName(name)) throw new Error("transfer_invalid_name");
+  return fileExports + "/" + selection + "/" + name;
+}
+
+async function privateSelectionPath(selection: string, name: string): Promise<string> {
+  const path = desktopSelectionPath(selection, name);
+  if (!(await lstat(fileExports)).isDirectory()
+    || !(await lstat(fileExports + "/" + selection)).isDirectory()
+    || !(await lstat(path)).isFile()) throw new Error("transfer_invalid_name");
+  return path;
+}
+
+export async function discardDesktopSelection(selection: string, name: string): Promise<void> {
+  const path = await privateSelectionPath(selection, name).catch(() => null);
+  if (!path) return;
+  await unlink(path).catch(() => undefined);
+  await rmdir(fileExports + "/" + selection).catch(() => undefined);
+}
+
+export async function pickDesktopSelection(
+  selection: string,
+  kind: "file" | "photo",
+  stage: (selection: string, name: string, totalBytes: number, offset: number, bytes: Uint8Array | null) => Promise<void>,
+  isCurrent: () => boolean,
+  pickNativeFile?: (id: string) => Promise<string | null>,
+): Promise<string | null> {
+  if (!isCurrent()) return null;
+  if (kind === "file" && pickNativeFile && (platform.os === "ios" || platform.os === "android")) {
+    const name = await pickNativeFile(selection);
+    if (name && !isCurrent()) {
+      await discardDesktopSelection(selection, name);
+      return null;
+    }
+    return name;
+  }
+  // Photo Picker and older runners only provide a Blob, so limit their
+  // in-memory selection and stage it in bounded binary slices.
+  const [picked] = kind === "photo"
+    ? await Picker.pickImages({ multiple: false, format: "current" })
+    : await Picker.pickFiles({ multiple: false, maxSize: maxSharedFileBytes });
+  if (!picked || !isCurrent()) return null;
+  const file = picked.file;
+  if (!file || file.size > maxSharedFileBytes) throw new Error("transfer_picker_limit");
+  const name = file.name;
+  desktopSelectionPath(selection, name);
+  // fs.writeFile replaces its target and accepts only 8 MiB. Send binary
+  // slices to the native selection instead, including an empty first slice.
+  const block = 1024 * 1024;
+  let offset = 0;
+  try {
+    do {
+      if (!isCurrent()) throw new Error("transfer_cancelled");
+      const end = Math.min(offset + block, file.size);
+      const bytes = await file.slice(offset, end).bytes();
+      if (!isCurrent()) throw new Error("transfer_cancelled");
+      if (bytes.length !== end - offset) throw new Error("transfer_invalid_size");
+      await stage(selection, name, file.size, offset, bytes);
+      offset = end;
+    } while (offset < file.size);
+    return name;
+  } catch (error) {
+    await stage(selection, name, file.size, offset, null).catch(() => undefined);
+    throw error;
+  }
+}
+
+export async function shareDesktopSelection(
+  share: MobileSharePort, selection: string, name: string, title: string, isCurrent: () => boolean,
+): Promise<boolean> {
+  if (!await share.available()) throw new Error("transfer_share_unavailable");
+  if (!isCurrent()) return false;
+  const path = await privateSelectionPath(selection, name);
+  if (!isCurrent()) return false;
+  return (await share.show({ title, files: [path] })).action === "shared";
 }
 
 function unsupported(what: string): Promise<never> {
